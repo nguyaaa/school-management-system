@@ -80,22 +80,38 @@ AT_USERNAME = os.getenv("AT_USERNAME", "sandbox")
 AT_API_KEY = os.getenv("AT_API_KEY", "")
 
 def send_bulk_sms(recipients: list[str], message: str, school_id: str | None = None) -> dict:
+    """Send bulk SMS via Africa's Talking."""
     if not AT_API_KEY:
-        return {"success": False, "error": "Set AT_API_KEY in secrets."}
+        return {"success": False, "error": "SMS not configured. Add AT_USERNAME and AT_API_KEY in Streamlit Secrets."}
+    if not recipients:
+        return {"success": False, "error": "No recipients selected."}
+    # Clean numbers (remove spaces, ensure they start with country code)
+    clean = []
+    for r in recipients:
+        r = r.strip().replace(" ", "").replace("-", "")
+        if r.startswith("0"):
+            r = "254" + r[1:]  # Kenya default
+        elif not r.startswith("+") and not r.startswith("254"):
+            r = "254" + r
+        clean.append(r)
     try:
         import africastalking
         africastalking.initialize(AT_USERNAME, AT_API_KEY)
         sms = africastalking.SMS
-        response = sms.send(message, recipients)
-        sb.table("sms_log").insert({
-            "id": str(uuid.uuid4())[:8],
-            "school_id": school_id,
-            "recipients": ",".join(recipients),
-            "message": message,
-            "sent_at": str(date.today()),
-            "status": "sent"
-        }).execute()
-        return {"success": True, "response": response}
+        response = sms.send(message, clean)
+        # Log it
+        try:
+            sb.table("sms_log").insert({
+                "id": str(uuid.uuid4())[:8],
+                "school_id": school_id or "",
+                "recipients": ",".join(clean),
+                "message": message,
+                "sent_at": str(date.today()),
+                "status": "sent"
+            }).execute()
+        except Exception:
+            pass  # don't fail if logging fails
+        return {"success": True, "response": response, "count": len(clean)}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -251,19 +267,37 @@ if role == "SuperAdmin":
 
     with t4:
         st.subheader("Bulk SMS")
-        message = st.text_area("Message")
-        # Collect phones
+        st.caption("Type phone numbers below (e.g. 254732958817) or select from existing students/teachers.")
+        message = st.text_area("Message", placeholder="Type your SMS message here...")
+        
+        # Manual entry (primary way)
+        manual = st.text_area("Phone numbers (one per line or comma separated)", 
+                              placeholder="254732958817\n2547xxxxxxxx", height=100)
+        
+        # Optional: select from existing
         studs = sb.table("students").select("phone").execute().data
         teaches = sb.table("teachers").select("phone").execute().data
         phones = [p["phone"] for p in studs + teaches if p.get("phone")]
-        selected = st.multiselect("Recipients", list(set(phones)))
-        manual = st.text_input("Or comma-separated numbers")
+        selected = st.multiselect("Or select from saved contacts (optional)", list(set(phones))) if phones else []
+        
         recipients = selected[:]
         if manual:
-            recipients += [x.strip() for x in manual.split(",") if x.strip()]
-        if st.button("Send") and message and recipients:
-            result = send_bulk_sms(recipients, message)
-            st.success("Sent!") if result["success"] else st.error(result["error"])
+            for line in manual.replace(",", "\n").split("\n"):
+                num = line.strip()
+                if num:
+                    recipients.append(num)
+        
+        if st.button("Send SMS", type="primary"):
+            if not message:
+                st.error("Please type a message.")
+            elif not recipients:
+                st.error("Please enter at least one phone number.")
+            else:
+                result = send_bulk_sms(recipients, message)
+                if result["success"]:
+                    st.success(f"SMS sent to {result.get('count', len(recipients))} number(s)!")
+                else:
+                    st.error(result["error"])
 
 # ====================== SCHOOL ADMIN ======================
 else:
@@ -368,15 +402,31 @@ else:
 
     with tabs[5]:
         st.subheader("Bulk SMS")
-        message = st.text_area("Message")
+        st.caption("Send to students/teachers of this school or type numbers manually.")
+        message = st.text_area("Message", placeholder="Type your message...")
+        manual = st.text_area("Phone numbers (one per line or comma separated)", 
+                              placeholder="254732958817", height=80)
+        
         studs = sb.table("students").select("phone").eq("school_id", school_id).execute().data
         teaches = sb.table("teachers").select("phone").eq("school_id", school_id).execute().data
         phones = [p["phone"] for p in studs + teaches if p.get("phone")]
-        selected = st.multiselect("Recipients", list(set(phones)))
-        manual = st.text_input("Or comma-separated numbers")
+        selected = st.multiselect("Or select from this school", list(set(phones))) if phones else []
+        
         recipients = selected[:]
         if manual:
-            recipients += [x.strip() for x in manual.split(",") if x.strip()]
-        if st.button("Send SMS") and message and recipients:
-            result = send_bulk_sms(recipients, message, school_id)
-            st.success("Sent!") if result["success"] else st.error(result["error"])
+            for line in manual.replace(",", "\n").split("\n"):
+                num = line.strip()
+                if num:
+                    recipients.append(num)
+        
+        if st.button("Send SMS", type="primary"):
+            if not message:
+                st.error("Please type a message.")
+            elif not recipients:
+                st.error("Please enter at least one phone number.")
+            else:
+                result = send_bulk_sms(recipients, message, school_id)
+                if result["success"]:
+                    st.success(f"Sent to {result.get('count', len(recipients))} number(s)!")
+                else:
+                    st.error(result["error"])
