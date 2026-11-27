@@ -3,83 +3,113 @@ import pandas as pd
 from datetime import date, datetime
 import uuid
 
-# Safe initialization — always ensure keys exist
+# ---------------------------------------------------------------------------
+# Data initialization (multi-school)
+# ---------------------------------------------------------------------------
 def init_data():
-    if "students" not in st.session_state:
-        st.session_state.students = pd.DataFrame([
-            {"id": "s001", "name": "Alice Johnson", "grade_level": "Grade 10", "email": "alice@school.edu", "parent_contact": "555-0101"},
-            {"id": "s002", "name": "Bob Smith", "grade_level": "Grade 10", "email": "bob@school.edu", "parent_contact": "555-0102"},
-            {"id": "s003", "name": "Carol White", "grade_level": "Grade 11", "email": "carol@school.edu", "parent_contact": "555-0103"},
-            {"id": "s004", "name": "David Brown", "grade_level": "Grade 9", "email": "david@school.edu", "parent_contact": "555-0104"},
+    if "schools" not in st.session_state:
+        st.session_state.schools = pd.DataFrame([
+            {"id": "sch001", "name": "Green Valley Primary", "level": "Primary", "code": "GVP", "active": True},
+            {"id": "sch002", "name": "Sunrise JSS", "level": "JSS", "code": "SJS", "active": True},
+            {"id": "sch003", "name": "Hilltop Senior School", "level": "Senior", "code": "HSS", "active": True},
         ])
-    if "teachers" not in st.session_state:
-        st.session_state.teachers = pd.DataFrame([
-            {"id": "t001", "name": "Ms. Emily Clark", "subject": "Mathematics", "email": "emily@school.edu"},
-            {"id": "t002", "name": "Mr. James Wilson", "subject": "Science", "email": "james@school.edu"},
-            {"id": "t003", "name": "Mrs. Sarah Lee", "subject": "English", "email": "sarah@school.edu"},
-        ])
-    if "classes" not in st.session_state:
-        st.session_state.classes = pd.DataFrame([
-            {"id": "c001", "name": "Math 10A", "subject": "Mathematics", "teacher_id": "t001", "room": "Room 201"},
-            {"id": "c002", "name": "Science 10B", "subject": "Science", "teacher_id": "t002", "room": "Lab 1"},
-            {"id": "c003", "name": "English 11", "subject": "English", "teacher_id": "t003", "room": "Room 105"},
-        ])
-    if "attendance" not in st.session_state:
-        st.session_state.attendance = pd.DataFrame([
-            {"id": "a001", "student_id": "s001", "class_id": "c001", "date": str(date.today()), "status": "Present"},
-            {"id": "a002", "student_id": "s002", "class_id": "c001", "date": str(date.today()), "status": "Absent"},
-        ])
-    if "grades" not in st.session_state:
-        st.session_state.grades = pd.DataFrame([
-            {"id": "g001", "student_id": "s001", "class_id": "c001", "score": 92.5, "term": "Term 1"},
-            {"id": "g002", "student_id": "s002", "class_id": "c001", "score": 78.0, "term": "Term 1"},
-            {"id": "g003", "student_id": "s001", "class_id": "c002", "score": 88.0, "term": "Term 1"},
-        ])
-    if "timetable" not in st.session_state:
-        st.session_state.timetable = pd.DataFrame([
-            {"id": "tt001", "class_id": "c001", "day": "Monday", "start_time": "08:00", "end_time": "09:00", "room": "Room 201"},
-            {"id": "tt002", "class_id": "c001", "day": "Wednesday", "start_time": "08:00", "end_time": "09:00", "room": "Room 201"},
-            {"id": "tt003", "class_id": "c002", "day": "Tuesday", "start_time": "10:00", "end_time": "11:00", "room": "Lab 1"},
-            {"id": "tt004", "class_id": "c003", "day": "Thursday", "start_time": "09:00", "end_time": "10:00", "room": "Room 105"},
-        ])
-    if "materials" not in st.session_state:
-        st.session_state.materials = pd.DataFrame([
-            {"id": "m001", "class_id": "c001", "title": "Algebra Basics", "type": "PDF", "link": "https://example.com/algebra.pdf", "uploaded": str(date.today())},
-            {"id": "m002", "class_id": "c002", "title": "Lab Safety Video", "type": "Video", "link": "https://example.com/safety.mp4", "uploaded": str(date.today())},
-            {"id": "m003", "class_id": "c003", "title": "Essay Writing Guide", "type": "Document", "link": "https://example.com/essay.docx", "uploaded": str(date.today())},
-        ])
+
     if "users" not in st.session_state:
         st.session_state.users = {
-            "admin": {"password": "admin123", "role": "Admin"},
-            "teacher": {"password": "teach123", "role": "Teacher"},
-            "student": {"password": "stud123", "role": "Student"},
+            "superadmin": {"password": "super123", "role": "SuperAdmin", "school_id": None},
+            "admin_primary": {"password": "admin123", "role": "SchoolAdmin", "school_id": "sch001"},
+            "admin_jss": {"password": "admin123", "role": "SchoolAdmin", "school_id": "sch002"},
+            "admin_senior": {"password": "admin123", "role": "SchoolAdmin", "school_id": "sch003"},
+            "teacher1": {"password": "teach123", "role": "Teacher", "school_id": "sch001"},
         }
+
+    # Per-school data stores
+    if "school_data" not in st.session_state:
+        st.session_state.school_data = {}
+
+    # Sample data for each school
+    sample = {
+        "sch001": {  # Primary
+            "students": pd.DataFrame([
+                {"id": "s001", "name": "Emma Brown", "grade": "Grade 3", "email": "emma@gvp.edu"},
+                {"id": "s002", "name": "Liam Davis", "grade": "Grade 5", "email": "liam@gvp.edu"},
+            ]),
+            "teachers": pd.DataFrame([
+                {"id": "t001", "name": "Ms. Grace", "subject": "English", "email": "grace@gvp.edu"},
+            ]),
+            "classes": pd.DataFrame([
+                {"id": "c001", "name": "English 3A", "subject": "English", "teacher_id": "t001"},
+            ]),
+        },
+        "sch002": {  # JSS
+            "students": pd.DataFrame([
+                {"id": "s003", "name": "Noah Wilson", "grade": "JSS 2", "email": "noah@sjs.edu"},
+            ]),
+            "teachers": pd.DataFrame([
+                {"id": "t002", "name": "Mr. Paul", "subject": "Mathematics", "email": "paul@sjs.edu"},
+            ]),
+            "classes": pd.DataFrame([
+                {"id": "c002", "name": "Math JSS2", "subject": "Mathematics", "teacher_id": "t002"},
+            ]),
+        },
+        "sch003": {  # Senior
+            "students": pd.DataFrame([
+                {"id": "s004", "name": "Olivia Taylor", "grade": "SS 2", "email": "olivia@hss.edu"},
+            ]),
+            "teachers": pd.DataFrame([
+                {"id": "t003", "name": "Dr. Helen", "subject": "Physics", "email": "helen@hss.edu"},
+            ]),
+            "classes": pd.DataFrame([
+                {"id": "c003", "name": "Physics SS2", "subject": "Physics", "teacher_id": "t003"},
+            ]),
+        },
+    }
+    for sid, data in sample.items():
+        if sid not in st.session_state.school_data:
+            st.session_state.school_data[sid] = {
+                "students": data["students"],
+                "teachers": data["teachers"],
+                "classes": data["classes"],
+                "attendance": pd.DataFrame(columns=["id", "student_id", "class_id", "date", "status"]),
+                "grades": pd.DataFrame(columns=["id", "student_id", "class_id", "score", "term"]),
+                "timetable": pd.DataFrame(columns=["id", "class_id", "day", "start_time", "end_time", "room"]),
+                "materials": pd.DataFrame(columns=["id", "class_id", "title", "type", "link", "uploaded"]),
+            }
+
+# Subjects by level
+SUBJECTS = {
+    "Primary": ["English", "Mathematics", "Science", "Social Studies", "Creative Arts", "Physical Education", "Religious Education"],
+    "JSS": ["English", "Mathematics", "Basic Science", "Basic Technology", "Social Studies", "Business Studies", "Civic Education", "French", "Computer Studies", "Physical Education"],
+    "Senior": ["English", "Mathematics", "Physics", "Chemistry", "Biology", "Economics", "Government", "Literature", "Geography", "Computer Science", "Further Mathematics", "Agricultural Science"],
+}
 
 init_data()
 
-# Theme
+# ---------------------------------------------------------------------------
+# UI Theme
+# ---------------------------------------------------------------------------
 st.markdown("""
 <style>
-    .main { background-color: #f4f6f9; }
-    h1, h2, h3 { color: #1a365d; font-weight: 700; }
-    .stMetric { background: white; padding: 16px; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); border-left: 4px solid #e8624d; }
-    div[data-testid="stTabs"] button { font-weight: 600; font-size: 16px; }
-    .stButton>button { background-color: #e8624d; color: white; border-radius: 8px; border: none; }
-    .stButton>button:hover { background-color: #d4513c; }
+    .main { background-color: #f8fafc; }
+    h1, h2, h3 { color: #1e3a5f; }
+    .stMetric { background: white; padding: 15px; border-radius: 10px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+    .stButton>button { background-color: #2563eb; color: white; border-radius: 8px; }
+    .stButton>button:hover { background-color: #1d4ed8; }
 </style>
 """, unsafe_allow_html=True)
 
 st.set_page_config(page_title="School Management System", layout="wide", page_icon="🏫")
 
-# Login
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
-    st.session_state.role = None
-    st.session_state.username = None
+    st.session_state.user = None
 
 if not st.session_state.logged_in:
-    st.title("🏫 School Management System")
-    st.markdown("### Welcome — Please log in")
+    st.title("🏫 Multi-School Management System")
+    st.markdown("### Host / School Login")
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         with st.form("login"):
@@ -89,284 +119,244 @@ if not st.session_state.logged_in:
                 user = st.session_state.users.get(username)
                 if user and user["password"] == password:
                     st.session_state.logged_in = True
-                    st.session_state.role = user["role"]
-                    st.session_state.username = username
+                    st.session_state.user = {"username": username, **user}
                     st.rerun()
                 else:
-                    st.error("Invalid username or password")
-        st.info("**Demo Accounts**  \nAdmin: `admin` / `admin123`  \nTeacher: `teacher` / `teach123`  \nStudent: `student` / `stud123`")
+                    st.error("Invalid credentials")
+        st.info("""
+        **Demo Accounts**  
+        Super Admin (Host): `superadmin` / `super123`  
+        Primary School Admin: `admin_primary` / `admin123`  
+        JSS Admin: `admin_jss` / `admin123`  
+        Senior Admin: `admin_senior` / `admin123`
+        """)
     st.stop()
 
-# Sidebar
+# ---------------------------------------------------------------------------
+# Logged-in experience
+# ---------------------------------------------------------------------------
+user = st.session_state.user
+role = user["role"]
+school_id = user.get("school_id")
+
 with st.sidebar:
-    st.markdown(f"### 👋 Hello, {st.session_state.username}")
-    st.caption(f"Role: **{st.session_state.role}**")
+    st.markdown(f"### {user['username']}")
+    st.caption(f"Role: **{role}**")
+    if school_id:
+        school_name = st.session_state.schools[st.session_state.schools["id"] == school_id]["name"].iloc[0]
+        st.caption(f"School: **{school_name}**")
     if st.button("Logout", use_container_width=True):
-        for key in list(st.session_state.keys()):
-            del st.session_state[key]
+        st.session_state.logged_in = False
+        st.session_state.user = None
         st.rerun()
-    st.divider()
-    st.caption("In-memory demo • Data lasts for this session")
 
 st.title("🏫 School Management System")
-st.caption("Students • Attendance • Grades • Timetable • Online Learning")
 
-tabs = st.tabs(["Dashboard", "Students", "Classes & Teachers", "Timetable", "Online Learning", "Attendance", "Grades"])
+# ====================== SUPER ADMIN ======================
+if role == "SuperAdmin":
+    st.header("Host Control Panel — Register & Manage Schools")
+    tab1, tab2 = st.tabs(["Schools", "Create School Admin"])
 
-# Dashboard
-with tabs[0]:
-    st.header("Dashboard")
-    students = st.session_state.students
-    teachers = st.session_state.teachers
-    classes = st.session_state.classes
-    attendance = st.session_state.attendance
-    grades = st.session_state.grades
-    materials = st.session_state.materials
+    with tab1:
+        st.subheader("Registered Schools")
+        st.dataframe(st.session_state.schools, use_container_width=True, hide_index=True)
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Students", len(students))
-    c2.metric("Teachers", len(teachers))
-    c3.metric("Classes", len(classes))
-    c4.metric("Materials", len(materials))
-
-    if not grades.empty:
-        st.metric("Average Score", f"{grades['score'].mean():.1f}")
-
-    col_a, col_b = st.columns(2)
-    with col_a:
-        st.subheader("Recent Students")
-        st.dataframe(students[["name", "grade_level", "email"]], use_container_width=True, hide_index=True)
-    with col_b:
-        st.subheader("Today’s Timetable")
-        today = datetime.now().strftime("%A")
-        today_tt = st.session_state.timetable[st.session_state.timetable["day"] == today]
-        if not today_tt.empty:
-            class_map = classes.set_index("id")["name"].to_dict()
-            today_tt = today_tt.copy()
-            today_tt["class"] = today_tt["class_id"].map(class_map)
-            st.dataframe(today_tt[["class", "start_time", "end_time", "room"]], use_container_width=True, hide_index=True)
-        else:
-            st.info("No classes scheduled today")
-
-# Students
-with tabs[1]:
-    st.header("Student Management")
-    can_edit = st.session_state.role in ["Admin", "Teacher"]
-    if can_edit:
-        with st.form("add_student", clear_on_submit=True):
-            c1, c2 = st.columns(2)
-            name = c1.text_input("Full Name")
-            grade_level = c2.selectbox("Grade Level", [f"Grade {i}" for i in range(1, 13)])
-            email = c1.text_input("Email")
-            parent = c2.text_input("Parent Contact")
-            if st.form_submit_button("Add Student", use_container_width=True) and name:
+        st.markdown("---")
+        st.subheader("Register New School")
+        with st.form("new_school"):
+            name = st.text_input("School Name")
+            level = st.selectbox("Level", ["Primary", "JSS", "Senior"])
+            code = st.text_input("School Code (short)")
+            if st.form_submit_button("Register School") and name and code:
+                new_id = "sch" + str(uuid.uuid4())[:6]
                 new_row = pd.DataFrame([{
-                    "id": str(uuid.uuid4())[:8],
-                    "name": name,
-                    "grade_level": grade_level,
-                    "email": email,
-                    "parent_contact": parent
+                    "id": new_id, "name": name, "level": level, "code": code, "active": True
                 }])
-                st.session_state.students = pd.concat([st.session_state.students, new_row], ignore_index=True)
-                st.success(f"Added {name}")
+                st.session_state.schools = pd.concat([st.session_state.schools, new_row], ignore_index=True)
+                # Initialize empty data for the new school
+                st.session_state.school_data[new_id] = {
+                    "students": pd.DataFrame(columns=["id", "name", "grade", "email"]),
+                    "teachers": pd.DataFrame(columns=["id", "name", "subject", "email"]),
+                    "classes": pd.DataFrame(columns=["id", "name", "subject", "teacher_id"]),
+                    "attendance": pd.DataFrame(columns=["id", "student_id", "class_id", "date", "status"]),
+                    "grades": pd.DataFrame(columns=["id", "student_id", "class_id", "score", "term"]),
+                    "timetable": pd.DataFrame(columns=["id", "class_id", "day", "start_time", "end_time", "room"]),
+                    "materials": pd.DataFrame(columns=["id", "class_id", "title", "type", "link", "uploaded"]),
+                }
+                st.success(f"School '{name}' registered!")
                 st.rerun()
 
-    students = st.session_state.students
-    if not students.empty:
-        st.dataframe(students, use_container_width=True, hide_index=True)
-        if can_edit and not students.empty:
-            to_delete = st.selectbox("Delete student", students["name"].tolist())
-            if st.button("Delete Selected"):
-                st.session_state.students = students[students["name"] != to_delete]
-                st.success("Deleted")
+    with tab2:
+        st.subheader("Create School Admin Account")
+        with st.form("new_admin"):
+            uname = st.text_input("Username")
+            pwd = st.text_input("Password")
+            school_opts = st.session_state.schools["name"].tolist()
+            selected_school = st.selectbox("Assign to School", school_opts)
+            if st.form_submit_button("Create Admin") and uname and pwd:
+                sid = st.session_state.schools[st.session_state.schools["name"] == selected_school]["id"].iloc[0]
+                st.session_state.users[uname] = {
+                    "password": pwd, "role": "SchoolAdmin", "school_id": sid
+                }
+                st.success(f"Admin '{uname}' created for {selected_school}")
                 st.rerun()
 
-# Classes & Teachers
-with tabs[2]:
-    st.header("Classes & Teachers")
-    can_edit = st.session_state.role == "Admin"
-    col1, col2 = st.columns(2)
+        st.markdown("**Existing Users**")
+        users_df = pd.DataFrame([
+            {"username": k, "role": v["role"], "school_id": v.get("school_id", "-")}
+            for k, v in st.session_state.users.items()
+        ])
+        st.dataframe(users_df, use_container_width=True, hide_index=True)
 
-    with col1:
-        st.subheader("Teachers")
+# ====================== SCHOOL ADMIN / TEACHER ======================
+else:
+    if not school_id or school_id not in st.session_state.school_data:
+        st.error("No school assigned to this account.")
+        st.stop()
+
+    data = st.session_state.school_data[school_id]
+    school_info = st.session_state.schools[st.session_state.schools["id"] == school_id].iloc[0]
+    level = school_info["level"]
+    subjects = SUBJECTS.get(level, [])
+
+    st.caption(f"**{school_info['name']}** · Level: {level}")
+
+    tabs = st.tabs(["Dashboard", "Students", "Teachers & Classes", "Timetable", "Materials", "Attendance", "Grades"])
+
+    # Dashboard
+    with tabs[0]:
+        st.header("Dashboard")
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Students", len(data["students"]))
+        c2.metric("Teachers", len(data["teachers"]))
+        c3.metric("Classes", len(data["classes"]))
+
+    # Students
+    with tabs[1]:
+        st.header("Students")
+        can_edit = role in ["SchoolAdmin", "Teacher"]
         if can_edit:
-            with st.form("add_teacher", clear_on_submit=True):
-                t_name = st.text_input("Name")
-                t_subject = st.text_input("Subject")
-                t_email = st.text_input("Email")
-                if st.form_submit_button("Add Teacher") and t_name:
-                    new_row = pd.DataFrame([{
-                        "id": str(uuid.uuid4())[:8],
-                        "name": t_name,
-                        "subject": t_subject,
-                        "email": t_email
-                    }])
-                    st.session_state.teachers = pd.concat([st.session_state.teachers, new_row], ignore_index=True)
-                    st.success("Teacher added")
+            with st.form("add_student"):
+                name = st.text_input("Name")
+                grade = st.text_input("Grade / Class")
+                email = st.text_input("Email")
+                if st.form_submit_button("Add Student") and name:
+                    new = pd.DataFrame([{"id": str(uuid.uuid4())[:8], "name": name, "grade": grade, "email": email}])
+                    data["students"] = pd.concat([data["students"], new], ignore_index=True)
+                    st.success("Added")
                     st.rerun()
-        if not st.session_state.teachers.empty:
-            st.dataframe(st.session_state.teachers, use_container_width=True, hide_index=True)
+        if not data["students"].empty:
+            st.dataframe(data["students"], use_container_width=True, hide_index=True)
 
-    with col2:
-        st.subheader("Classes")
-        if can_edit:
-            with st.form("add_class", clear_on_submit=True):
-                c_name = st.text_input("Class Name")
-                c_subject = st.text_input("Subject")
+    # Teachers & Classes
+    with tabs[2]:
+        st.header("Teachers & Classes")
+        col1, col2 = st.columns(2)
+        with col1:
+            st.subheader("Teachers")
+            if role == "SchoolAdmin":
+                with st.form("add_teacher"):
+                    tname = st.text_input("Teacher Name")
+                    tsub = st.selectbox("Subject", subjects)
+                    temail = st.text_input("Email")
+                    if st.form_submit_button("Add Teacher") and tname:
+                        new = pd.DataFrame([{"id": str(uuid.uuid4())[:8], "name": tname, "subject": tsub, "email": temail}])
+                        data["teachers"] = pd.concat([data["teachers"], new], ignore_index=True)
+                        st.success("Added")
+                        st.rerun()
+            if not data["teachers"].empty:
+                st.dataframe(data["teachers"], use_container_width=True, hide_index=True)
+        with col2:
+            st.subheader("Classes")
+            if role == "SchoolAdmin":
+                with st.form("add_class"):
+                    cname = st.text_input("Class Name")
+                    csub = st.selectbox("Subject", subjects, key="csub")
+                    topts = ["None"] + data["teachers"]["name"].tolist() if not data["teachers"].empty else ["None"]
+                    tsel = st.selectbox("Teacher", topts)
+                    if st.form_submit_button("Add Class") and cname:
+                        tid = None
+                        if tsel != "None" and not data["teachers"].empty:
+                            tid = data["teachers"][data["teachers"]["name"] == tsel]["id"].iloc[0]
+                        new = pd.DataFrame([{"id": str(uuid.uuid4())[:8], "name": cname, "subject": csub, "teacher_id": tid}])
+                        data["classes"] = pd.concat([data["classes"], new], ignore_index=True)
+                        st.success("Added")
+                        st.rerun()
+            if not data["classes"].empty:
+                st.dataframe(data["classes"], use_container_width=True, hide_index=True)
+
+    # Timetable
+    with tabs[3]:
+        st.header("Timetable")
+        if role in ["SchoolAdmin", "Teacher"] and not data["classes"].empty:
+            with st.form("add_tt"):
+                cname = st.selectbox("Class", data["classes"]["name"].tolist())
+                day = st.selectbox("Day", ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"])
+                start = st.text_input("Start", "08:00")
+                end = st.text_input("End", "09:00")
                 room = st.text_input("Room")
-                teacher_opts = ["None"] + st.session_state.teachers["name"].tolist() if not st.session_state.teachers.empty else ["None"]
-                selected = st.selectbox("Teacher", teacher_opts)
-                if st.form_submit_button("Add Class") and c_name:
-                    teacher_id = None
-                    if selected != "None" and not st.session_state.teachers.empty:
-                        teacher_id = st.session_state.teachers[st.session_state.teachers["name"] == selected]["id"].iloc[0]
-                    new_row = pd.DataFrame([{
-                        "id": str(uuid.uuid4())[:8],
-                        "name": c_name,
-                        "subject": c_subject,
-                        "teacher_id": teacher_id,
-                        "room": room
-                    }])
-                    st.session_state.classes = pd.concat([st.session_state.classes, new_row], ignore_index=True)
-                    st.success("Class added")
+                if st.form_submit_button("Add Slot"):
+                    cid = data["classes"][data["classes"]["name"] == cname]["id"].iloc[0]
+                    new = pd.DataFrame([{"id": str(uuid.uuid4())[:8], "class_id": cid, "day": day, "start_time": start, "end_time": end, "room": room}])
+                    data["timetable"] = pd.concat([data["timetable"], new], ignore_index=True)
+                    st.success("Added")
                     st.rerun()
-        if not st.session_state.classes.empty:
-            st.dataframe(st.session_state.classes, use_container_width=True, hide_index=True)
+        if not data["timetable"].empty:
+            st.dataframe(data["timetable"], use_container_width=True, hide_index=True)
 
-# Timetable
-with tabs[3]:
-    st.header("Timetable")
-    can_edit = st.session_state.role in ["Admin", "Teacher"]
-    if can_edit and not st.session_state.classes.empty:
-        with st.form("add_timetable", clear_on_submit=True):
-            class_opts = st.session_state.classes["name"].tolist()
-            class_name = st.selectbox("Class", class_opts)
-            day = st.selectbox("Day", ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"])
-            c1, c2 = st.columns(2)
-            start = c1.text_input("Start Time (HH:MM)", "08:00")
-            end = c2.text_input("End Time (HH:MM)", "09:00")
-            room = st.text_input("Room")
-            if st.form_submit_button("Add to Timetable") and class_name:
-                cid = st.session_state.classes[st.session_state.classes["name"] == class_name]["id"].iloc[0]
-                new_row = pd.DataFrame([{
-                    "id": str(uuid.uuid4())[:8],
-                    "class_id": cid,
-                    "day": day,
-                    "start_time": start,
-                    "end_time": end,
-                    "room": room
-                }])
-                st.session_state.timetable = pd.concat([st.session_state.timetable, new_row], ignore_index=True)
-                st.success("Timetable entry added")
-                st.rerun()
+    # Materials
+    with tabs[4]:
+        st.header("Online Learning Materials")
+        if role in ["SchoolAdmin", "Teacher"] and not data["classes"].empty:
+            with st.form("add_mat"):
+                cname = st.selectbox("Class", data["classes"]["name"].tolist(), key="matc")
+                title = st.text_input("Title")
+                mtype = st.selectbox("Type", ["PDF", "Video", "Link", "Document"])
+                link = st.text_input("Link")
+                if st.form_submit_button("Add Material") and title:
+                    cid = data["classes"][data["classes"]["name"] == cname]["id"].iloc[0]
+                    new = pd.DataFrame([{"id": str(uuid.uuid4())[:8], "class_id": cid, "title": title, "type": mtype, "link": link, "uploaded": str(date.today())}])
+                    data["materials"] = pd.concat([data["materials"], new], ignore_index=True)
+                    st.success("Added")
+                    st.rerun()
+        if not data["materials"].empty:
+            st.dataframe(data["materials"], use_container_width=True, hide_index=True)
 
-    tt = st.session_state.timetable.copy()
-    if not tt.empty:
-        class_map = st.session_state.classes.set_index("id")["name"].to_dict()
-        tt["class"] = tt["class_id"].map(class_map)
-        st.dataframe(tt[["class", "day", "start_time", "end_time", "room"]], use_container_width=True, hide_index=True)
-    else:
-        st.info("No timetable entries yet")
-
-# Online Learning
-with tabs[4]:
-    st.header("Online Learning Materials")
-    can_edit = st.session_state.role in ["Admin", "Teacher"]
-    if can_edit and not st.session_state.classes.empty:
-        with st.form("add_material", clear_on_submit=True):
-            class_opts = st.session_state.classes["name"].tolist()
-            class_name = st.selectbox("Class", class_opts)
-            title = st.text_input("Title")
-            mat_type = st.selectbox("Type", ["PDF", "Video", "Document", "Link", "Quiz"])
-            link = st.text_input("Link / URL")
-            if st.form_submit_button("Upload Material") and title and link:
-                cid = st.session_state.classes[st.session_state.classes["name"] == class_name]["id"].iloc[0]
-                new_row = pd.DataFrame([{
-                    "id": str(uuid.uuid4())[:8],
-                    "class_id": cid,
-                    "title": title,
-                    "type": mat_type,
-                    "link": link,
-                    "uploaded": str(date.today())
-                }])
-                st.session_state.materials = pd.concat([st.session_state.materials, new_row], ignore_index=True)
-                st.success("Material added")
-                st.rerun()
-
-    mats = st.session_state.materials.copy()
-    if not mats.empty:
-        class_map = st.session_state.classes.set_index("id")["name"].to_dict()
-        mats["class"] = mats["class_id"].map(class_map)
-        for _, row in mats.iterrows():
-            st.markdown(f"**{row['title']}** · {row['type']} · {row['class']}")
-            st.markdown(f"[Open Material]({row['link']}) · Uploaded: {row['uploaded']}")
-            st.divider()
-    else:
-        st.info("No learning materials yet")
-
-# Attendance
-with tabs[5]:
-    st.header("Attendance")
-    can_record = st.session_state.role in ["Admin", "Teacher"]
-    students = st.session_state.students
-    classes = st.session_state.classes
-    if students.empty or classes.empty:
-        st.warning("Add students and classes first.")
-    else:
-        if can_record:
-            with st.form("att_form", clear_on_submit=True):
-                student = st.selectbox("Student", students["name"].tolist())
-                class_name = st.selectbox("Class", classes["name"].tolist())
-                att_date = st.date_input("Date", value=date.today())
-                status = st.selectbox("Status", ["Present", "Absent", "Late", "Excused"])
-                if st.form_submit_button("Record Attendance"):
-                    sid = students[students["name"] == student]["id"].iloc[0]
-                    cid = classes[classes["name"] == class_name]["id"].iloc[0]
-                    new_row = pd.DataFrame([{
-                        "id": str(uuid.uuid4())[:8],
-                        "student_id": sid,
-                        "class_id": cid,
-                        "date": str(att_date),
-                        "status": status
-                    }])
-                    st.session_state.attendance = pd.concat([st.session_state.attendance, new_row], ignore_index=True)
+    # Attendance
+    with tabs[5]:
+        st.header("Attendance")
+        if role in ["SchoolAdmin", "Teacher"] and not data["students"].empty and not data["classes"].empty:
+            with st.form("att"):
+                sname = st.selectbox("Student", data["students"]["name"].tolist())
+                cname = st.selectbox("Class", data["classes"]["name"].tolist())
+                adate = st.date_input("Date", date.today())
+                status = st.selectbox("Status", ["Present", "Absent", "Late"])
+                if st.form_submit_button("Record"):
+                    sid = data["students"][data["students"]["name"] == sname]["id"].iloc[0]
+                    cid = data["classes"][data["classes"]["name"] == cname]["id"].iloc[0]
+                    new = pd.DataFrame([{"id": str(uuid.uuid4())[:8], "student_id": sid, "class_id": cid, "date": str(adate), "status": status}])
+                    data["attendance"] = pd.concat([data["attendance"], new], ignore_index=True)
                     st.success("Recorded")
                     st.rerun()
+        if not data["attendance"].empty:
+            st.dataframe(data["attendance"], use_container_width=True, hide_index=True)
 
-        att = st.session_state.attendance
-        if not att.empty:
-            st.dataframe(att, use_container_width=True, hide_index=True)
-
-# Grades
-with tabs[6]:
-    st.header("Grades")
-    can_edit_grades = st.session_state.role in ["Admin", "Teacher"]
-    students = st.session_state.students
-    classes = st.session_state.classes
-    if students.empty or classes.empty:
-        st.warning("Add students and classes first.")
-    else:
-        if can_edit_grades:
-            with st.form("grade_form", clear_on_submit=True):
-                student = st.selectbox("Student", students["name"].tolist(), key="gs")
-                class_name = st.selectbox("Class", classes["name"].tolist(), key="gc")
-                score = st.number_input("Score", 0.0, 100.0, 80.0)
-                term = st.selectbox("Term", ["Term 1", "Term 2", "Term 3", "Final"])
+    # Grades
+    with tabs[6]:
+        st.header("Grades")
+        if role in ["SchoolAdmin", "Teacher"] and not data["students"].empty and not data["classes"].empty:
+            with st.form("grade"):
+                sname = st.selectbox("Student", data["students"]["name"].tolist(), key="gs")
+                cname = st.selectbox("Class", data["classes"]["name"].tolist(), key="gc")
+                score = st.number_input("Score", 0.0, 100.0, 75.0)
+                term = st.selectbox("Term", ["Term 1", "Term 2", "Term 3"])
                 if st.form_submit_button("Save Grade"):
-                    sid = students[students["name"] == student]["id"].iloc[0]
-                    cid = classes[classes["name"] == class_name]["id"].iloc[0]
-                    new_row = pd.DataFrame([{
-                        "id": str(uuid.uuid4())[:8],
-                        "student_id": sid,
-                        "class_id": cid,
-                        "score": score,
-                        "term": term
-                    }])
-                    st.session_state.grades = pd.concat([st.session_state.grades, new_row], ignore_index=True)
-                    st.success("Grade saved")
+                    sid = data["students"][data["students"]["name"] == sname]["id"].iloc[0]
+                    cid = data["classes"][data["classes"]["name"] == cname]["id"].iloc[0]
+                    new = pd.DataFrame([{"id": str(uuid.uuid4())[:8], "student_id": sid, "class_id": cid, "score": score, "term": term}])
+                    data["grades"] = pd.concat([data["grades"], new], ignore_index=True)
+                    st.success("Saved")
                     st.rerun()
-
-        grades = st.session_state.grades
-        if not grades.empty:
-            st.dataframe(grades, use_container_width=True, hide_index=True)
-            st.metric("Average Score", f"{grades['score'].mean():.1f}")
+        if not data["grades"].empty:
+            st.dataframe(data["grades"], use_container_width=True, hide_index=True)
+            st.metric("Average", f"{data['grades']['score'].mean():.1f}")
