@@ -1,15 +1,4 @@
-"""Multi-School Management System — Supabase Version
 
-Permanent cloud storage with Supabase (free Postgres).
-Bulk SMS via Africa's Talking.
-
-Setup:
-1. Create a free project at https://supabase.com
-2. Run schema_grading.sql (and your existing schema) in the Supabase SQL Editor
-3. Add secrets in Streamlit Cloud
-
-Run: streamlit run app.py
-"""
 import hashlib
 import hmac
 import html
