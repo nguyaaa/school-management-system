@@ -57,9 +57,9 @@ def seed_if_empty():
     if res.data:
         return
     schools = [
-        {"id": "sch001", "name": "Green Valley Primary", "level": "Primary", "code": "GVP", "active": True},
-        {"id": "sch002", "name": "Sunrise JSS", "level": "JSS", "code": "SJS", "active": True},
-        {"id": "sch003", "name": "Hilltop Senior School", "level": "Senior", "code": "HSS", "active": True},
+        {"id": "sch001", "name": "njoroge ", "level": "Primary", "code": "GVP", "active": True},
+        {"id": "sch002", "name": "tom", "level": "JSS", "code": "SJS", "active": True},
+        {"id": "sch003", "name": "nguya", "level": "Senior", "code": "HSS", "active": True},
     ]
     sb.table("schools").insert(schools).execute()
 
