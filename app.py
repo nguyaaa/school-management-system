@@ -12,7 +12,10 @@ Run: streamlit run app.py
 """
 import hashlib
 import hmac
+import html
+import io
 import os
+import re
 import uuid
 from datetime import date
 
@@ -581,13 +584,488 @@ def _tab_reports(school_id, students, subjects, tasks):
 
 
 # ---------------------------------------------------------------------------
+# UI helpers (hero banner, stat cards)
+# ---------------------------------------------------------------------------
+def hero(title: str, subtitle: str = ""):
+    st.markdown(f'<div class="hero"><h1>{title}</h1><p>{subtitle}</p></div>', unsafe_allow_html=True)
+
+
+def stat_card(label: str, value, icon: str, tone: str) -> str:
+    return (f'<div class="stat-card {tone}"><div class="stat-icon">{icon}</div>'
+            f'<div><div class="stat-value">{value}</div><div class="stat-label">{label}</div></div></div>')
+
+
+def class_chips(counts: dict) -> str:
+    chips = "".join(
+        f'<span class="chip"><b>{html.escape(str(g))}</b><i>{n}</i></span>'
+        for g, n in counts.items())
+    return f'<div class="chip-row">{chips}</div>'
+
+
+# ---------------------------------------------------------------------------
+# Students: bulk upload, automatic grade classification, class management
+# ---------------------------------------------------------------------------
+STANDARD_GRADES = (["PP1", "PP2"] + [f"Grade {n}" for n in range(1, 13)]
+                   + [f"Form {n}" for n in range(1, 5)])
+NO_COL = "— none —"
+ALIASES = {
+    "name": ["name", "student", "student name", "full name", "fullname", "pupil", "pupil name",
+             "learner", "learner name"],
+    "grade": ["grade", "class", "form", "level", "std", "standard", "stream", "year"],
+    "email": ["email", "e-mail", "email address"],
+    "phone": ["phone", "phone number", "mobile", "tel", "telephone", "contact",
+              "parent phone", "guardian phone", "parent contact"],
+}
+
+
+def normalize_grade(raw) -> str:
+    """'grade7', 'G7', 'Class 7', 'STD 7', '7' -> 'Grade 7'; 'pp 1' -> 'PP1'; 'form 2' -> 'Form 2'."""
+    if raw is None or (not isinstance(raw, str) and pd.isna(raw)):
+        return ""
+    s = str(raw).strip()
+    if not s or s.lower() in ("nan", "none", "null"):
+        return ""
+    t = re.sub(r"[_\-./]+", " ", s.lower()).strip()
+    m = re.search(r"\bpp\s*([12])\b", t)
+    if m:
+        return f"PP{m.group(1)}"
+    n = re.search(r"(\d{1,2})", t)
+    if n:
+        num = int(n.group(1))
+        if "form" in t and 1 <= num <= 4:
+            return f"Form {num}"
+        if 1 <= num <= 12:
+            return f"Grade {num}"
+    return s.title()
+
+
+def grade_sort_key(g: str):
+    return (STANDARD_GRADES.index(g) if g in STANDARD_GRADES else len(STANDARD_GRADES), g or "")
+
+
+def normalize_phone(raw) -> str:
+    """Kenyan numbers -> +2547XXXXXXXX (needed by Africa's Talking SMS)."""
+    if raw is None or (not isinstance(raw, str) and pd.isna(raw)):
+        return ""
+    s = str(raw).strip()
+    if re.fullmatch(r"\d+\.0", s):        # Excel turned the number into a float
+        s = s[:-2]
+    s = re.sub(r"[^\d+]", "", s)
+    if not s:
+        return ""
+    if s.startswith("+"):
+        return s
+    if s.startswith("254") and len(s) == 12:
+        return "+" + s
+    if s.startswith("0") and len(s) == 10:
+        return "+254" + s[1:]
+    if len(s) == 9 and s[0] in "71":
+        return "+254" + s
+    return s
+
+
+def tidy_name(raw) -> str:
+    if raw is None or (not isinstance(raw, str) and pd.isna(raw)):
+        return ""
+    s = re.sub(r"\s+", " ", str(raw)).strip()
+    if s.lower() in ("nan", "none", "null"):
+        return ""
+    return s.title() if (s.isupper() or s.islower()) else s
+
+
+def detect_columns(cols: list) -> dict:
+    low = {str(c).lower().strip(): c for c in cols}
+    return {field: next((low[n] for n in names if n in low), None) for field, names in ALIASES.items()}
+
+
+def read_upload(f, sheet_key: str) -> pd.DataFrame:
+    data = f.getvalue()
+    if f.name.lower().endswith(".csv"):
+        try:
+            df = pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False, encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            df = pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False, encoding="latin-1")
+    else:
+        xl = pd.ExcelFile(io.BytesIO(data))
+        sheet = xl.sheet_names[0]
+        if len(xl.sheet_names) > 1:
+            sheet = st.selectbox("Sheet", xl.sheet_names, key=sheet_key)
+        df = xl.parse(sheet, dtype=str).fillna("")
+    df.columns = [str(c).strip() for c in df.columns]
+    mask = df.apply(lambda r: any(str(v).strip() for v in r), axis=1)
+    return df[mask].reset_index(drop=True)
+
+
+def render_student_import(school_id: str, students: list):
+    msg = st.session_state.pop("import_msg", None)
+    if msg:
+        st.success(msg)
+
+    st.markdown("Upload your class list. Every learner is sorted into their grade automatically "
+                "(`grade7`, `G7`, `Class 7` and `7` all become **Grade 7**), phone numbers are "
+                "converted to `+254…` format, and duplicates are caught before anything is saved.")
+    template = pd.DataFrame({"Name": ["Jane Wanjiru", "John Otieno"], "Class": ["Grade 7", "Grade 8"],
+                             "Phone": ["0712345678", "0723456789"], "Email": ["", ""]})
+    st.download_button("⬇️ Download template (CSV)", template.to_csv(index=False).encode(),
+                       "students_template.csv", "text/csv")
+
+    up_key = f"stu_upload_{st.session_state.get('upl_n', 0)}"
+    f = st.file_uploader("Student list (CSV or Excel)", type=["csv", "xlsx"], key=up_key)
+    if not f:
+        st.caption("The first row must be the column headings, e.g. Name, Class, Phone, Email.")
+        return
+    raw = safe(lambda: read_upload(f, f"sheet_{up_key}"), "Could not read the file")
+    if raw is None:
+        return
+    if raw.empty:
+        st.error("The file has no rows.")
+        return
+
+    cols = list(raw.columns)
+    det = detect_columns(cols)
+    st.markdown("##### 1 · Match columns")
+    mc = st.columns(4)
+
+    def pick(i, label, key):
+        idx = cols.index(det[key]) + 1 if det.get(key) in cols else 0
+        return mc[i].selectbox(label, [NO_COL] + cols, index=idx, key=f"map_{key}_{up_key}")
+
+    name_col = pick(0, "Student name", "name")
+    grade_col = pick(1, "Grade / Class", "grade")
+    phone_col = pick(2, "Phone", "phone")
+    email_col = pick(3, "Email", "email")
+    if name_col == NO_COL:
+        st.error("Choose which column holds the student names.")
+        return
+    default_grade = st.selectbox(
+        "Grade for rows that have no grade in the file", ["(leave blank)"] + STANDARD_GRADES,
+        key=f"defg_{up_key}")
+
+    def col(c):
+        return raw[c] if c != NO_COL else pd.Series([""] * len(raw))
+
+    grades = col(grade_col).map(normalize_grade)
+    if default_grade != "(leave blank)":
+        grades = grades.where(grades != "", default_grade)
+    prev = pd.DataFrame({
+        "Import": True,
+        "Name": col(name_col).map(tidy_name),
+        "Grade": grades,
+        "Phone": col(phone_col).map(normalize_phone),
+        "Email": col(email_col).astype(str).str.strip(),
+    })
+
+    st.markdown("##### 2 · Review and fix")
+    extra = sorted({g for g in prev["Grade"] if g and g not in STANDARD_GRADES})
+    opts = [""] + STANDARD_GRADES + extra
+    sig = f"{f.name}_{f.size}_{name_col}_{grade_col}_{phone_col}_{email_col}_{default_grade}"
+    edited = st.data_editor(
+        prev, key=f"stu_prev_{sig}", hide_index=True, use_container_width=True,
+        height=min(420, 38 * (len(prev) + 1) + 3),
+        column_config={
+            "Import": st.column_config.CheckboxColumn("Import", width="small"),
+            "Name": st.column_config.TextColumn("Name"),
+            "Grade": st.column_config.SelectboxColumn("Grade", options=opts),
+        })
+
+    chosen = edited[edited["Import"]].copy()
+    chosen["Name"] = chosen["Name"].fillna("").astype(str).str.strip()
+    no_name = int((chosen["Name"] == "").sum())
+    chosen = chosen[chosen["Name"] != ""]
+    chosen["Grade"] = chosen["Grade"].fillna("")
+    chosen["_key"] = list(zip(chosen["Name"].str.lower(), chosen["Grade"]))
+    existing = {(s["name"].strip().lower(), normalize_grade(s.get("grade")))
+                for s in students if s.get("name")}
+    dup_file = chosen.duplicated("_key")
+    in_system = chosen["_key"].isin(existing)
+    skip_existing = st.checkbox("Skip students already in the system (same name and grade)", True)
+    keep = ~dup_file
+    if skip_existing:
+        keep &= ~in_system
+    ready = chosen[keep].drop(columns="_key")
+
+    st.markdown("##### 3 · Summary")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Ready to import", len(ready))
+    m2.metric("Duplicates skipped", int(dup_file.sum() + ((in_system & ~dup_file).sum() if skip_existing else 0)))
+    m3.metric("Missing name", no_name)
+    m4.metric("No grade", int((ready["Grade"] == "").sum()))
+    if len(ready):
+        counts = ready["Grade"].replace("", "Unassigned").value_counts()
+        counts = {g: int(counts[g]) for g in sorted(counts.index, key=grade_sort_key)}
+        st.markdown(class_chips(counts), unsafe_allow_html=True)
+
+    if st.button(f"✅ Import {len(ready)} students", type="primary", disabled=len(ready) == 0):
+        records = [{"id": uuid.uuid4().hex[:10], "school_id": school_id, "name": r.Name,
+                    "grade": r.Grade, "email": r.Email, "phone": r.Phone}
+                   for r in ready.itertuples()]
+        prog, done = st.progress(0.0), 0
+        for i in range(0, len(records), 200):
+            chunk = records[i:i + 200]
+            if safe(lambda: sb.table("students").insert(chunk).execute(),
+                    f"Import stopped after {done} students") is None:
+                break
+            done += len(chunk)
+            prog.progress(done / len(records))
+        if done:
+            refresh()
+        if done == len(records):
+            st.session_state["import_msg"] = f"Imported {done} students into {ready['Grade'].replace('', 'Unassigned').nunique()} class(es)."
+            st.session_state["upl_n"] = st.session_state.get("upl_n", 0) + 1
+            st.rerun()
+        elif done:
+            st.warning(f"Imported {done} of {len(records)}. Upload the file again - students "
+                       "already added will be skipped.")
+
+
+def _students_list(school_id: str, students: list):
+    if not students:
+        st.info("No students yet. Use **Bulk upload** to add a whole class list, or add one below.")
+    else:
+        df = pd.DataFrame(students)
+        for c in ("grade", "phone", "email"):
+            if c not in df:
+                df[c] = ""
+        df["grade"] = df["grade"].fillna("")
+        df["_o"] = df["grade"].map(lambda g: grade_sort_key(normalize_grade(g))[0])
+        grades = sorted({g for g in df["grade"] if g}, key=lambda g: grade_sort_key(normalize_grade(g)))
+        f1, f2 = st.columns([1, 2])
+        pick_g = f1.selectbox("Class", ["All classes"] + grades, key="stu_filter")
+        q = f2.text_input("Search by name or phone", key="stu_search")
+        if pick_g != "All classes":
+            df = df[df["grade"] == pick_g]
+        if q.strip():
+            ql = q.strip().lower()
+            df = df[df["name"].str.lower().str.contains(ql, na=False)
+                    | df["phone"].fillna("").str.contains(ql, na=False)]
+        df = df.sort_values(["_o", "grade", "name"])
+        st.caption(f"Showing {len(df)} of {len(students)} students")
+        st.dataframe(df[["name", "grade", "phone", "email"]].rename(columns=str.title),
+                     use_container_width=True, hide_index=True)
+
+    with st.expander("➕ Add one student"):
+        with st.form("add_student", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            name = c1.text_input("Name")
+            grade = c2.selectbox("Grade", [""] + STANDARD_GRADES)
+            phone = c1.text_input("Phone")
+            email = c2.text_input("Email")
+            if st.form_submit_button("Add student") and name.strip():
+                res = safe(lambda: sb.table("students").insert({
+                    "id": uuid.uuid4().hex[:10], "school_id": school_id, "name": tidy_name(name),
+                    "grade": grade, "email": email.strip(), "phone": normalize_phone(phone),
+                }).execute(), "Could not add student")
+                if res is not None:
+                    refresh()
+                    st.rerun()
+
+    if students:
+        with st.expander("🗑️ Remove students"):
+            label = {s["id"]: f"{s['name']} ({s.get('grade') or 'no grade'})" for s in students}
+            gone = st.multiselect("Students to remove", list(label), format_func=lambda i: label[i])
+            if gone and st.checkbox("Yes, remove them permanently", key="rm_ok") and st.button("Remove"):
+                if safe(lambda: sb.table("students").delete().in_("id", gone).execute(),
+                        "Could not remove students") is not None:
+                    refresh()
+                    st.rerun()
+
+
+def _students_classes(school_id: str, students: list):
+    if not students:
+        st.info("Add or upload students first.")
+        return
+    counts: dict = {}
+    for s in students:
+        g = (s.get("grade") or "").strip() or "Unassigned"
+        counts[g] = counts.get(g, 0) + 1
+    counts = {g: counts[g] for g in sorted(counts, key=lambda g: grade_sort_key(normalize_grade(g)
+                                                                                 if g != "Unassigned" else ""))}
+    st.markdown("##### Class sizes")
+    st.markdown(class_chips(counts), unsafe_allow_html=True)
+
+    st.markdown("##### Move students to another class")
+    with st.form("move_students"):
+        label = {s["id"]: f"{s['name']} ({s.get('grade') or 'no grade'})" for s in students}
+        ids = st.multiselect("Students", list(label), format_func=lambda i: label[i])
+        target = st.selectbox("Move to", STANDARD_GRADES)
+        if st.form_submit_button("Move") and ids:
+            if safe(lambda: sb.table("students").update({"grade": target}).in_("id", ids).execute(),
+                    "Could not move students") is not None:
+                refresh()
+                st.rerun()
+
+    st.markdown("##### Tidy existing grade names")
+    changes = [(s["id"], s["name"], s.get("grade") or "", normalize_grade(s.get("grade")))
+               for s in students if normalize_grade(s.get("grade")) != (s.get("grade") or "")]
+    if not changes:
+        st.success("All grade names are already in the standard format.")
+    else:
+        st.dataframe(pd.DataFrame(changes, columns=["id", "Student", "Current", "Standard"])
+                     .drop(columns="id"), use_container_width=True, hide_index=True)
+        st.caption("Class streams such as '7A' or '7 East' are folded into the grade (Grade 7).")
+        if st.button(f"Standardise {len(changes)} grade name(s)"):
+            by_new: dict = {}
+            for sid, _, _, new in changes:
+                by_new.setdefault(new, []).append(sid)
+            ok = True
+            for new, ids in by_new.items():
+                ok &= safe(lambda: sb.table("students").update({"grade": new}).in_("id", ids).execute(),
+                           "Could not update grades") is not None
+            refresh()
+            if ok:
+                st.rerun()
+
+    with st.expander("⚠️ Remove a whole class (e.g. to undo a wrong import)"):
+        g = st.selectbox("Class", list(counts), key="rm_class")
+        n = counts[g]
+        st.warning(f"This permanently deletes {n} student(s) in '{g}'.")
+        if st.checkbox("I understand", key="rm_class_ok") and st.button(f"Delete {n} students"):
+            q = sb.table("students").delete().eq("school_id", school_id)
+            q = q.eq("grade", "") if g == "Unassigned" else q.eq("grade", g)
+            if safe(lambda: q.execute(), "Could not delete class") is not None:
+                refresh()
+                st.rerun()
+
+
+def render_students(school_id: str):
+    students = load("students", school_id)
+    tabs = st.tabs(["👩‍🎓 All students", "⬆️ Bulk upload", "🏷️ Classes"])
+    with tabs[0]:
+        _students_list(school_id, students)
+    with tabs[1]:
+        render_student_import(school_id, students)
+    with tabs[2]:
+        _students_classes(school_id, students)
+
+
+# ---------------------------------- Dashboard --------------------------------
+def render_dashboard(school_id: str):
+    students = load("students", school_id)
+    teachers = load("teachers", school_id)
+    subjects = load("subjects", school_id)
+    tasks = load("assessment_tasks", school_id)
+    groups = load("project_groups", school_id)
+
+    counts: dict = {}
+    for s in students:
+        g = normalize_grade(s.get("grade")) or "Unassigned"
+        counts[g] = counts.get(g, 0) + 1
+    counts = {g: counts[g] for g in sorted(counts, key=lambda g: grade_sort_key("" if g == "Unassigned" else g))}
+
+    cards = [("Students", len(students), "🎓", "blue"), ("Teachers", len(teachers), "👩‍🏫", "green"),
+             ("Classes", len([g for g in counts if g != "Unassigned"]), "🏷️", "amber"),
+             ("Assessment tasks", len(tasks), "📝", "violet")]
+    for c, (label, val, icon, tone) in zip(st.columns(4), cards):
+        c.markdown(stat_card(label, val, icon, tone), unsafe_allow_html=True)
+
+    left, right = st.columns([3, 2])
+    with left:
+        st.markdown("#### Students per class")
+        if not counts:
+            st.info("No students yet - head to **Students → Bulk upload**.")
+        else:
+            mx = max(counts.values())
+            rows = "".join(
+                f'<div class="bar-row"><span class="bar-label">{html.escape(g)}</span>'
+                f'<div class="bar-track"><div class="bar-fill" style="width:{n / mx * 100:.0f}%"></div></div>'
+                f'<span class="bar-count">{n}</span></div>' for g, n in counts.items())
+            st.markdown(f'<div class="panel">{rows}</div>', unsafe_allow_html=True)
+    with right:
+        st.markdown("#### Getting started")
+        steps = [("Add students", bool(students)), ("Add subjects", bool(subjects)),
+                 ("Create tasks", bool(tasks)),
+                 ("Create KNEC project groups", bool(groups))]
+        items = "".join(f'<div class="step {"done" if ok else ""}"><span>{"✓" if ok else "○"}</span>{t}</div>'
+                        for t, ok in steps)
+        st.markdown(f'<div class="panel">{items}</div>', unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
 # Theme
 # ---------------------------------------------------------------------------
 st.markdown("""
 <style>
-    .main { background-color: #f8fafc; }
-    h1, h2, h3 { color: #1e3a5f; }
-    .stButton>button { background-color: #2563eb; color: white; border-radius: 8px; }
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+.stApp, .stApp p, .stApp label, .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp input,
+.stApp textarea, .stApp button, .stApp td, .stApp th { font-family: 'Inter', 'Segoe UI', sans-serif; }
+.stApp { background: linear-gradient(180deg, #f4f7fb 0%, #eaf0fa 100%); }
+#MainMenu, footer { visibility: hidden; }
+.block-container { padding-top: 2rem; max-width: 1250px; }
+h1, h2, h3, h4 { color: #1e3a5f; letter-spacing: -0.01em; }
+h4 { margin-top: 1.2rem; }
+
+/* Hero banner */
+.hero { background: linear-gradient(120deg, #1d4ed8 0%, #4f46e5 55%, #7c3aed 100%);
+        border-radius: 20px; padding: 28px 34px; margin-bottom: 18px;
+        box-shadow: 0 12px 30px rgba(79, 70, 229, .25); }
+.hero h1 { color: #fff; margin: 0; padding: 0; font-size: 2rem; font-weight: 800; }
+.hero p { color: #dbe4ff; margin: 6px 0 0 0; font-size: 1rem; }
+.badge { display: inline-block; background: #e0e7ff; color: #3730a3; padding: 5px 14px;
+         border-radius: 999px; font-weight: 600; font-size: .85rem; margin-bottom: 12px; }
+
+/* Stat cards */
+.stat-card { display: flex; align-items: center; gap: 16px; background: #fff; border-radius: 16px;
+             padding: 18px 20px; border: 1px solid #e3e8f2; box-shadow: 0 4px 14px rgba(30, 58, 95, .06);
+             border-left: 6px solid var(--tone); margin-bottom: 14px; }
+.stat-card.blue { --tone: #2563eb; } .stat-card.green { --tone: #16a34a; }
+.stat-card.amber { --tone: #f59e0b; } .stat-card.violet { --tone: #7c3aed; }
+.stat-icon { font-size: 1.8rem; background: #f1f5ff; border-radius: 12px; width: 52px; height: 52px;
+             display: flex; align-items: center; justify-content: center; }
+.stat-value { font-size: 1.9rem; font-weight: 800; color: #1e3a5f; line-height: 1.1; }
+.stat-label { color: #64748b; font-size: .85rem; font-weight: 500; }
+
+/* Panels, bars, chips, steps */
+.panel { background: #fff; border-radius: 16px; padding: 18px 20px; border: 1px solid #e3e8f2;
+         box-shadow: 0 4px 14px rgba(30, 58, 95, .06); }
+.bar-row { display: flex; align-items: center; gap: 12px; margin: 9px 0; }
+.bar-label { width: 90px; font-weight: 600; color: #334155; font-size: .9rem; }
+.bar-track { flex: 1; background: #eef2fb; border-radius: 999px; height: 14px; overflow: hidden; }
+.bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #2563eb, #7c3aed); }
+.bar-count { width: 36px; text-align: right; font-weight: 700; color: #1e3a5f; }
+.chip-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 8px 0 14px 0; }
+.chip { background: #fff; border: 1px solid #dbe4ff; border-radius: 999px; padding: 6px 8px 6px 14px;
+        display: inline-flex; gap: 10px; align-items: center; color: #1e3a5f; font-size: .9rem; }
+.chip i { font-style: normal; background: #2563eb; color: #fff; border-radius: 999px;
+          padding: 2px 10px; font-weight: 700; font-size: .8rem; }
+.step { padding: 9px 0; color: #475569; font-weight: 500; border-bottom: 1px dashed #e3e8f2; }
+.step:last-child { border-bottom: none; }
+.step span { display: inline-block; width: 26px; height: 26px; line-height: 26px; text-align: center;
+             border-radius: 50%; background: #e2e8f0; margin-right: 12px; font-weight: 700; }
+.step.done { color: #166534; } .step.done span { background: #22c55e; color: #fff; }
+
+/* Tabs */
+.stTabs [data-baseweb="tab-list"] { gap: 6px; background: #fff; padding: 6px; border-radius: 14px;
+        border: 1px solid #e3e8f2; box-shadow: 0 3px 10px rgba(30, 58, 95, .05); }
+.stTabs [data-baseweb="tab"] { border-radius: 10px; padding: 8px 16px; height: auto; font-weight: 600; }
+.stTabs [aria-selected="true"] { background: linear-gradient(120deg, #2563eb, #4f46e5); }
+.stTabs [aria-selected="true"] p { color: #fff !important; }
+.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] { display: none; }
+
+/* Buttons */
+.stButton > button, .stFormSubmitButton > button, .stDownloadButton > button {
+    background: linear-gradient(120deg, #2563eb, #4f46e5); color: #fff; border: none;
+    border-radius: 10px; font-weight: 600; padding: .5rem 1.1rem;
+    box-shadow: 0 4px 12px rgba(37, 99, 235, .25); transition: transform .12s, box-shadow .12s; }
+.stButton > button:hover, .stFormSubmitButton > button:hover, .stDownloadButton > button:hover {
+    transform: translateY(-1px); box-shadow: 0 8px 18px rgba(37, 99, 235, .35); color: #fff; }
+.stButton > button:disabled { background: #cbd5e1; box-shadow: none; }
+
+/* Cards: forms, expanders, metrics, tables, inputs */
+div[data-testid="stForm"] { background: #fff; border-radius: 16px; border: 1px solid #e3e8f2;
+                            padding: 18px 20px; box-shadow: 0 4px 14px rgba(30, 58, 95, .05); }
+div[data-testid="stExpander"] { background: #fff; border-radius: 14px; border: 1px solid #e3e8f2; }
+div[data-testid="stMetric"] { background: #fff; border-radius: 14px; border: 1px solid #e3e8f2;
+                              padding: 12px 16px; box-shadow: 0 3px 10px rgba(30, 58, 95, .05); }
+div[data-testid="stDataFrame"], div[data-testid="stDataEditor"] { border-radius: 14px; overflow: hidden;
+        border: 1px solid #e3e8f2; box-shadow: 0 3px 10px rgba(30, 58, 95, .05); }
+div[data-baseweb="input"], div[data-baseweb="select"] > div, div[data-baseweb="textarea"] { border-radius: 10px; }
+
+/* Sidebar */
+section[data-testid="stSidebar"] { background: linear-gradient(180deg, #0f2a4a 0%, #1e3a8a 100%); }
+section[data-testid="stSidebar"] h3, section[data-testid="stSidebar"] p,
+section[data-testid="stSidebar"] span, section[data-testid="stSidebar"] div { color: #e8eefc; }
+section[data-testid="stSidebar"] .stButton > button { background: rgba(255,255,255,.14);
+        box-shadow: none; border: 1px solid rgba(255,255,255,.25); }
 </style>
 """, unsafe_allow_html=True)
 
@@ -599,8 +1077,8 @@ if "logged_in" not in st.session_state:
     st.session_state.user = None
 
 if not st.session_state.logged_in:
-    st.title("🏫 Multi-School Management System")
-    st.markdown("### Login (Supabase)")
+    hero("🏫 Multi-School Management System", "Students, grades, KNEC projects and SMS - all in one place.")
+    st.markdown("### Sign in")
     _, col, _ = st.columns([1, 2, 1])
     with col:
         with st.form("login"):
@@ -667,8 +1145,7 @@ with st.sidebar:
         st.session_state.user = None
         st.rerun()
 
-st.title("🏫 School Management System")
-st.caption("Powered by Supabase — data is permanently stored in the cloud.")
+hero("🏫 School Management System", f"Welcome back, {user['username']} · your data is stored securely in the cloud")
 
 # ====================== SUPER ADMIN ======================
 if role == "SuperAdmin":
@@ -756,37 +1233,15 @@ else:
     if not school:
         st.error("School not found.")
         st.stop()
-    st.caption(f"**{school[0]['name']}** · {school[0]['level']}")
+    st.markdown(f'<span class="badge">🏫 {html.escape(school[0]["name"])} · {html.escape(school[0]["level"])}</span>', unsafe_allow_html=True)
 
-    tabs = st.tabs(["Dashboard", "Students", "Teachers", "Attendance", "Grades", "SMS"])
+    tabs = st.tabs(["🏠 Dashboard", "🎓 Students", "👩‍🏫 Teachers", "🗓️ Attendance", "📝 Grades", "💬 SMS"])
 
     with tabs[0]:
-        students = sb.table("students").select("*").eq("school_id", school_id).execute().data
-        teachers = sb.table("teachers").select("*").eq("school_id", school_id).execute().data
-        c1, c2 = st.columns(2)
-        c1.metric("Students", len(students))
-        c2.metric("Teachers", len(teachers))
-        if students:
-            st.dataframe(pd.DataFrame(students), use_container_width=True, hide_index=True)
+        render_dashboard(school_id)
 
     with tabs[1]:
-        with st.form("add_student"):
-            name = st.text_input("Name")
-            grade = st.text_input("Grade")
-            email = st.text_input("Email")
-            phone = st.text_input("Phone")
-            if st.form_submit_button("Add") and name:
-                sb.table("students").insert({
-                    "id": str(uuid.uuid4())[:8],
-                    "school_id": school_id,
-                    "name": name, "grade": grade, "email": email, "phone": phone
-                }).execute()
-                refresh()
-                st.success("Added")
-                st.rerun()
-        students = sb.table("students").select("*").eq("school_id", school_id).execute().data
-        if students:
-            st.dataframe(pd.DataFrame(students), use_container_width=True, hide_index=True)
+        render_students(school_id)
 
     with tabs[2]:
         with st.form("add_teacher"):
