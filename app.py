@@ -109,7 +109,7 @@ def send_bulk_sms(recipients: list[str], message: str, school_id: str | None = N
 # ---------------------------------------------------------------------------
 BUCKET = "portfolios"          # private Supabase Storage bucket
 MAX_UPLOAD_MB = 50             # Supabase free plan per-file limit
-TASK_TYPES = ["Class Task", "Test", "Exam", "KNEC Project"]
+TASK_TYPES = ["Class Task", "Test", "Exam", "Assignment"]   # grading only; KNEC projects live in their own module
 TERMS = ["Term 1", "Term 2", "Term 3"]
 # CBC performance levels: (minimum %, code, meaning). Edit to match your school policy.
 LEVELS = [
@@ -169,31 +169,35 @@ def roster_for(students: list, task: dict) -> list:
 
 
 def render_grades(school_id: str, level: str = ""):
+    """Grading module: continuous assessment, tests and exams. KNEC projects are separate."""
     students = load("students", school_id)
     subjects = load("subjects", school_id)
-    tasks = load("assessment_tasks", school_id)
+    tasks = [t for t in load("assessment_tasks", school_id) if t["task_type"] != "KNEC Project"]
 
-    tabs = st.tabs(["📚 Subjects & Tasks", "🎯 KNEC Project", "✏️ Enter Marks", "👥 KNEC Groups",
-                    "📁 Portfolios", "📊 Reports", "🏆 Rankings"])
+    hero("📝 Grading Hub", "Subjects, class tasks, tests and exams · marks, reports and rankings", "grading")
+    tabs = st.tabs(["📚 Subjects & Tasks", "✏️ Enter Marks", "📊 Reports", "🏆 Rankings"])
     with tabs[0]:
         _tab_subjects_tasks(school_id, subjects, tasks)
     with tabs[1]:
-        _tab_knec(school_id, level, students, subjects, tasks)
-    with tabs[2]:
         _tab_marks(school_id, students, subjects, tasks)
+    with tabs[2]:
+        _tab_reports(school_id, students, subjects, tasks, kp="rp")
     with tabs[3]:
-        _tab_groups(school_id, students, tasks, subjects)
-    with tabs[4]:
-        _tab_portfolios(school_id, tasks, subjects)
-    with tabs[5]:
-        _tab_reports(school_id, students, subjects, tasks)
-    with tabs[6]:
-        _tab_rankings(school_id, students, subjects, tasks)
+        _tab_rankings(school_id, students, subjects, tasks, kp="rk")
 
     legacy = load("grades", school_id)
     if legacy:
         with st.expander("Older single-score grades (kept for reference)"):
             st.dataframe(pd.DataFrame(legacy), use_container_width=True, hide_index=True)
+
+
+def render_knec(school_id: str, level: str = ""):
+    """KNEC project module: its own design, marks, groups, portfolios and reports."""
+    students = load("students", school_id)
+    subjects = load("subjects", school_id)
+    tasks = load("assessment_tasks", school_id)
+    hero("🎯 KNEC Projects", "Project design, group work, portfolios and learner project results", "knec")
+    _tab_knec(school_id, level, students, subjects, tasks)
 
 
 # ----------------------------- Subjects & tasks -----------------------------
@@ -796,14 +800,19 @@ def _tab_knec(school_id, level, students, subjects, tasks):
     lv = st.radio("Level", ["Primary", "JSS"], index=default, horizontal=True, key="knec_level",
                   format_func=lambda x: f"{x} ({len(KNEC_SUBJECTS[x])} subjects)")
     knec = [t for t in tasks if t["task_type"] == "KNEC Project"]
-    t1, t2, t3, t4 = st.tabs(["🧩 Design tasks", "✏️ Enter marks", "📋 Class summary", "🏆 Rankings"])
+    t1, t2, t3, t4, t5, t6 = st.tabs(["🧩 Design tasks", "✏️ Enter marks", "👥 Groups", "📁 Portfolios",
+                                      "📋 Class summary", "🏆 Rankings"])
     with t1:
         _knec_design(school_id, lv, subjects, knec)
     with t2:
         _knec_marks(school_id, students, subjects, knec)
     with t3:
-        _tab_reports(school_id, students, subjects, knec, kp="kc")
+        _tab_groups(school_id, students, knec, subjects)
     with t4:
+        _tab_portfolios(school_id, knec, subjects)
+    with t5:
+        _tab_reports(school_id, students, subjects, knec, kp="kc")
+    with t6:
         _tab_rankings(school_id, students, subjects, knec, kp="kr")
 
 
@@ -1370,8 +1379,8 @@ def _materials(school_id, username, subjects, class_streams, students):
 # ---------------------------------------------------------------------------
 # UI helpers (hero banner, stat cards, chips)
 # ---------------------------------------------------------------------------
-def hero(title: str, subtitle: str = ""):
-    st.markdown(f'<div class="hero"><h1>{title}</h1><p>{subtitle}</p></div>', unsafe_allow_html=True)
+def hero(title: str, subtitle: str = "", cls: str = ""):
+    st.markdown(f'<div class="hero {cls}"><h1>{title}</h1><p>{subtitle}</p></div>', unsafe_allow_html=True)
 
 
 def stat_card(label: str, value, icon: str, tone: str) -> str:
@@ -1920,6 +1929,10 @@ h4 { margin-top: 1.2rem; }
         box-shadow: 0 12px 30px rgba(79, 70, 229, .25); }
 .hero h1 { color: #fff; margin: 0; padding: 0; font-size: 2rem; font-weight: 800; }
 .hero p { color: #dbe4ff; margin: 6px 0 0 0; font-size: 1rem; }
+.hero.grading { background: linear-gradient(120deg, #0f766e 0%, #0d9488 55%, #14b8a6 100%);
+                box-shadow: 0 12px 30px rgba(13, 148, 136, .25); }
+.hero.grading p { color: #ccfbf1; }
+.hero.knec { background: linear-gradient(120deg, #312e81 0%, #4338ca 55%, #6d28d9 100%); }
 .badge { display: inline-block; background: #e0e7ff; color: #3730a3; padding: 5px 14px;
          border-radius: 999px; font-weight: 600; font-size: .85rem; margin-bottom: 12px; }
 
@@ -2086,11 +2099,12 @@ hero("🏫 School Management System", f"Welcome back, {user['username']} · your
 
 # ====================== SUPER ADMIN ======================
 if role == "SuperAdmin":
-    st.header("Host Control Panel")
-    t1, t2, t3, t4 = st.tabs(["Schools", "Admins", "Requests", "Bulk SMS"])
+    st.header("Owner Control Panel")
+    st.caption("Full oversight of every school on the platform.")
+    t1, t2, t3, t4 = st.tabs(["Schools", "Admins", "Requests", "Message Schools"])
 
     with t1:
-        schools = sb.table("schools").select("*").execute().data
+        schools = sb.table("schools").select("*").execute().data or []
         st.dataframe(pd.DataFrame(schools), use_container_width=True, hide_index=True)
         with st.form("new_school"):
             name = st.text_input("School Name")
@@ -2103,6 +2117,26 @@ if role == "SuperAdmin":
                 }).execute()
                 st.success("School created.")
                 st.rerun()
+
+        if schools:
+            st.markdown("#### Remove a school")
+            sname = {s["id"]: s["name"] for s in schools}
+            doomed = st.selectbox("School", list(sname), format_func=lambda i: sname[i], key="owner_del_school")
+            st.error(f"This permanently deletes **{sname[doomed]}** and its admins, students, teachers, "
+                     "marks, classes and records. This cannot be undone.")
+            if st.checkbox("I understand and want to delete this school", key="owner_del_ok"):
+                if st.button("🗑️ Delete school permanently", type="primary", key="owner_del_btn"):
+                    ok = safe(lambda: sb.table("users").delete().eq("school_id", doomed).execute(),
+                              "Could not remove the school's admins")
+                    if ok is not None:
+                        ok = safe(lambda: sb.table("schools").delete().eq("id", doomed).execute(),
+                                  "Could not delete the school")
+                    if ok is not None:
+                        refresh()
+                        st.session_state["owner_msg"] = f"Deleted {sname[doomed]}."
+                        st.rerun()
+            if st.session_state.pop("owner_msg", None):
+                st.success("School deleted.")
 
     with t2:
         with st.form("new_admin"):
@@ -2145,20 +2179,35 @@ if role == "SuperAdmin":
             st.dataframe(pd.DataFrame(reqs)[["school_name", "level", "status", "date"]], use_container_width=True, hide_index=True)
 
     with t4:
-        st.subheader("Bulk SMS")
-        message = st.text_area("Message")
-        # Collect phones
-        studs = sb.table("students").select("phone").execute().data
-        teaches = sb.table("teachers").select("phone").execute().data
-        phones = [p["phone"] for p in studs + teaches if p.get("phone")]
-        selected = st.multiselect("Recipients", list(set(phones)))
-        manual = st.text_input("Or comma-separated numbers")
-        recipients = selected[:]
-        if manual:
-            recipients += [x.strip() for x in manual.split(",") if x.strip()]
-        if st.button("Send") and message and recipients:
-            result = send_bulk_sms(recipients, message)
-            st.success("Sent!") if result["success"] else st.error(result["error"])
+        st.subheader("Message schools")
+        st.caption("Send an SMS to parents, learners and teachers across any school on the platform.")
+        all_schools = sb.table("schools").select("id,name").execute().data or []
+        if not all_schools:
+            st.info("No schools registered yet.")
+        else:
+            sname = {s["id"]: s["name"] for s in all_schools}
+            target = st.multiselect("Send to schools", list(sname), default=list(sname),
+                                    format_func=lambda i: sname[i], key="owner_sms_schools")
+            message = st.text_area("Message", key="owner_sms_msg", max_chars=480)
+            phones = []
+            if target:
+                studs = sb.table("students").select("phone").in_("school_id", target).execute().data or []
+                teaches = sb.table("teachers").select("phone").in_("school_id", target).execute().data or []
+                phones = [p["phone"] for p in studs + teaches if p.get("phone")]
+            unique = sorted(set(phones))
+            st.caption(f"{len(unique)} unique number(s) across {len(target)} school(s).")
+            manual = st.text_input("Add extra numbers (comma-separated)", key="owner_sms_extra")
+            recipients = list(unique)
+            if manual:
+                recipients += [normalize_phone(x) for x in manual.split(",") if x.strip()]
+            recipients = sorted(set(r for r in recipients if r))
+            if st.button(f"📨 Send to {len(recipients)} recipient(s)", type="primary",
+                         disabled=not (message.strip() and recipients), key="owner_sms_send"):
+                result = send_bulk_sms(recipients, message)
+                if result["success"]:
+                    st.success(f"Message sent to {len(recipients)} recipient(s).")
+                else:
+                    st.error(result["error"])
 
 # ====================== SCHOOL ADMIN ======================
 else:
@@ -2172,7 +2221,8 @@ else:
         st.stop()
     st.markdown(f'<span class="badge">🏫 {html.escape(school[0]["name"])} · {html.escape(school[0]["level"])}</span>', unsafe_allow_html=True)
 
-    tabs = st.tabs(["🏠 Dashboard", "🎓 Students", "👩‍🏫 Teachers", "🗓️ Attendance", "📝 Grades", "💻 Online Classes", "💬 SMS"])
+    tabs = st.tabs(["🏠 Dashboard", "🎓 Students", "👩‍🏫 Teachers", "🗓️ Attendance", "📝 Grading",
+                    "🎯 KNEC Projects", "💻 Online Classes", "💬 SMS"])
 
     with tabs[0]:
         render_dashboard(school_id)
@@ -2224,9 +2274,12 @@ else:
         render_grades(school_id, school[0]["level"])
 
     with tabs[5]:
-        render_online(school_id, school[0]["name"], user["username"])
+        render_knec(school_id, school[0]["level"])
 
     with tabs[6]:
+        render_online(school_id, school[0]["name"], user["username"])
+
+    with tabs[7]:
         st.subheader("Bulk SMS")
         message = st.text_area("Message")
         studs = sb.table("students").select("phone").eq("school_id", school_id).execute().data
