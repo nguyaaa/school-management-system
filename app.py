@@ -120,13 +120,37 @@ LEVELS = [
 ]
 
 
-def level_for(pct) -> str:
+# Grades 7-9 (JSS) use the 8-level CBC scale.
+LEVELS_8 = [(90, "EE1", "Exceeding Expectation 1"), (75, "EE2", "Exceeding Expectation 2"),
+            (58, "ME1", "Meeting Expectation 1"), (41, "ME2", "Meeting Expectation 2"),
+            (31, "AE1", "Approaching Expectation 1"), (21, "AE2", "Approaching Expectation 2"),
+            (11, "BE1", "Below Expectation 1"), (0, "BE2", "Below Expectation 2")]
+
+
+def grade_number(grade) -> int:
+    m = re.search(r"(\d+)", str(grade or ""))
+    return int(m.group(1)) if m else 0
+
+
+def is_jss(grade) -> bool:
+    return str(grade or "").startswith("Grade") and grade_number(grade) >= 7
+
+
+def level_for(pct, grade=None) -> str:
+    """Performance level for a percentage. Pass the learner's grade so JSS gets the 8-level scale."""
     if pct is None or pd.isna(pct):
         return ""
-    for floor, code, _ in LEVELS:
+    scale = LEVELS_8 if is_jss(grade) else LEVELS
+    for floor, code, _ in scale:
         if pct >= floor:
             return code
-    return "BE"
+    return scale[-1][1]
+
+
+def level_legend() -> str:
+    four = " · ".join(f"{c} ≥{f}%" for f, c, _ in LEVELS)
+    eight = " · ".join(f"{c} ≥{f}%" for f, c, _ in LEVELS_8)
+    return f"Grades 1–6: {four}  |  Grades 7–9: {eight}"
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -175,14 +199,16 @@ def render_grades(school_id: str, level: str = ""):
     tasks = [t for t in load("assessment_tasks", school_id) if t["task_type"] != "KNEC Project"]
 
     hero("📝 Grading Hub", "Subjects, class tasks, tests and exams · marks, reports and rankings", "grading")
-    tabs = st.tabs(["📚 Subjects & Tasks", "✏️ Enter Marks", "📊 Reports", "🏆 Rankings"])
+    tabs = st.tabs(["📚 Subjects & Tasks", "✏️ Enter Marks", "🧾 Results", "📊 Reports", "🏆 Rankings"])
     with tabs[0]:
-        _tab_subjects_tasks(school_id, subjects, tasks)
+        _tab_subjects_tasks(school_id, subjects, tasks, level)
     with tabs[1]:
         _tab_marks(school_id, students, subjects, tasks)
     with tabs[2]:
-        _tab_reports(school_id, students, subjects, tasks, kp="rp")
+        _tab_results(school_id, students, subjects, tasks)
     with tabs[3]:
+        _tab_reports(school_id, students, subjects, tasks, kp="rp")
+    with tabs[4]:
         _tab_rankings(school_id, students, subjects, tasks, kp="rk")
 
     legacy = load("grades", school_id)
@@ -201,7 +227,20 @@ def render_knec(school_id: str, level: str = ""):
 
 
 # ----------------------------- Subjects & tasks -----------------------------
-def _tab_subjects_tasks(school_id, subjects, tasks):
+def _tab_subjects_tasks(school_id, subjects, tasks, level=""):
+    # Every standard learning area for the school's level, so grading covers all subjects.
+    lv = "Primary" if (level or "").lower().startswith("prim") else "JSS"
+    have = {s["name"].strip().lower() for s in subjects}
+    missing = [n for n in KNEC_SUBJECTS[lv] if n.lower() not in have]
+    if missing:
+        st.info(f"{len(missing)} of the {len(KNEC_SUBJECTS[lv])} {lv} learning areas are not added yet: "
+                f"{', '.join(missing)}")
+        if st.button(f"➕ Add all {len(missing)} missing subject(s)", type="primary", key="gr_add_std"):
+            if safe(lambda: sb.table("subjects").insert(
+                    [{"school_id": school_id, "name": n} for n in missing]).execute(),
+                    "Could not add subjects") is not None:
+                refresh()
+                st.rerun()
     sub_name = {s["id"]: s["name"] for s in subjects}
     c1, c2 = st.columns(2)
 
@@ -550,10 +589,10 @@ def build_board(students, subjects, tasks, scores, term="All", year="All"):
     piv.columns = subj_cols
     piv["Average %"] = piv[subj_cols].mean(axis=1).round(1)
     piv["Subjects"] = piv[subj_cols].notna().sum(axis=1).astype(int)
-    piv["Level"] = piv["Average %"].map(level_for)
     piv.insert(0, "Stream", [normalize_stream(info[i].get("stream")) for i in piv.index])
     piv.insert(0, "Grade", [normalize_grade(info[i].get("grade")) for i in piv.index])
     piv.insert(0, "Student", [info[i]["name"] for i in piv.index])
+    piv["Level"] = [level_for(p, g) for p, g in zip(piv["Average %"], piv["Grade"])]
     return m, piv, subj_cols
 
 
@@ -619,7 +658,7 @@ def _tab_reports(school_id, students, subjects, tasks, kp="rp"):
     st.subheader("Class summary (subject scores in %)")
     show = ["Student", "Grade", "Stream"] + subj_cols + ["Average %", "Level", "Stream Pos", "Grade Pos"]
     st.dataframe(view[show], use_container_width=True, hide_index=True)
-    st.caption("Levels: " + " · ".join(f"{c} = {n} (≥{f}%)" for f, c, n in LEVELS))
+    st.caption(level_legend())
     st.download_button("⬇️ Download CSV", view[show].to_csv(index=False).encode(), "class_summary.csv", "text/csv")
 
     st.subheader("Student breakdown")
@@ -633,7 +672,7 @@ def _tab_reports(school_id, students, subjects, tasks, kp="rp"):
     sub_name = {s["id"]: s["name"] for s in subjects}
     d = m[m["student_id"] == sid].copy()
     d["Subject"] = d["subject_id"].map(sub_name)
-    d["Level"] = d["pct"].map(level_for)
+    d["Level"] = [level_for(p, row["Grade"]) for p in d["pct"]]
     d["pct"] = d["pct"].round(1)
     st.dataframe(
         d[["Subject", "title", "task_type", "term", "year", "marks", "max_marks", "pct", "Level", "remarks"]]
@@ -774,7 +813,7 @@ def pick_project(tasks, subjects, key):
     return pmap[tid]
 
 
-def knec_results(edited, sub_tasks, labels):
+def knec_results(edited, sub_tasks, labels, grade=None):
     """Totals, percentage, level and class position for the marks grid (percent uses only tasks marked)."""
     cols = [labels[t["id"]] for t in sub_tasks]
     vals = edited[cols].apply(pd.to_numeric, errors="coerce")
@@ -789,7 +828,7 @@ def knec_results(edited, sub_tasks, labels):
         "Position": [_pos_label(p, f"{int(p)}/{n}") if pd.notna(p) else "" for p in pos],
         "Student": edited["Student"], "Stream": edited["Stream"],
         "Total": [f"{t:g}/{o:g}" if o > 0 else "" for t, o in zip(total, out_of)],
-        "%": pct, "Level": pct.map(level_for), "_p": pos,
+        "%": pct, "Level": [level_for(p, grade) for p in pct], "_p": pos,
     })
     res = res.sort_values(["_p", "Student"]).drop(columns="_p")
     return res, pct
@@ -993,7 +1032,7 @@ def _knec_marks(school_id, students, subjects, knec):
         df, key=f"km_edit_{sub}_{grade}_{term}_{year}_{stream}", hide_index=True, use_container_width=True,
         disabled=["student_id", "Student", "Stream"], column_config=cfg)
 
-    res, pct = knec_results(edited, sub_tasks, labels)
+    res, pct = knec_results(edited, sub_tasks, labels, grade)
     m1, m2, m3 = st.columns(3)
     m1.metric("Students marked", f"{int(pct.notna().sum())}/{len(edited)}")
     m2.metric("Class mean", f"{pct.mean():.1f}%" if pct.notna().any() else "-")
@@ -1031,8 +1070,7 @@ def _knec_marks(school_id, students, subjects, knec):
 
     st.markdown("##### Results preview (updates as you type)")
     st.dataframe(res, use_container_width=True, hide_index=True)
-    st.caption("Percent uses only the tasks that have been marked. Levels: "
-               + " · ".join(f"{c} ≥{f}%" for f, c, _ in LEVELS))
+    st.caption("Percent uses only the tasks that have been marked. Levels: " + level_legend())
 
 
 # ---------------------------------------------------------------------------
@@ -1379,6 +1417,218 @@ def _materials(school_id, username, subjects, class_streams, students):
 # ---------------------------------------------------------------------------
 # UI helpers (hero banner, stat cards, chips)
 # ---------------------------------------------------------------------------
+def _tab_results(school_id, students, subjects, tasks):
+    """Results by year and term for the whole school, one grade, or one class (grade + stream)."""
+    scores = load("task_scores", school_id)
+    all_m, _, _ = build_board(students, subjects, tasks, scores)
+    if all_m is None or all_m.empty:
+        st.info("Results will appear here once marks are saved.")
+        return
+    c1, c2, c3 = st.columns(3)
+    year = c1.selectbox("Year", sorted(all_m["year"].unique().tolist(), reverse=True), key="rs_year")
+    term = c2.selectbox("Term", ["All"] + TERMS, key="rs_term", format_func=lambda t: t if t != "All" else "Whole year")
+    scope = c3.radio("Show results for", ["Whole school", "Grade", "Class (grade + stream)"],
+                     horizontal=True, key="rs_scope")
+    _, board, _ = build_board(students, subjects, tasks, scores, term, year)
+    if board is None:
+        st.info("No marks match these filters.")
+        return
+
+    grade = stream = None
+    if scope != "Whole school":
+        grades = sorted({g for g in board["Grade"] if g}, key=grade_sort_key)
+        if not grades:
+            st.info("Students need a grade before results can be shown by class.")
+            return
+        d1, d2 = st.columns(2)
+        grade = d1.selectbox("Grade", grades, key="rs_grade")
+        if scope.startswith("Class"):
+            opts = sorted({s for s in board[board["Grade"] == grade]["Stream"]}) or [""]
+            stream = d2.selectbox("Stream", opts, key="rs_stream", format_func=lambda s: s or "(no stream)")
+
+    view_key = (year, term, scope, grade, stream)
+    if st.button("📊 View results", type="primary", key="rs_go"):
+        st.session_state["rs_view"] = view_key
+    if st.session_state.get("rs_view") != view_key:
+        st.caption("Pick the year, term and class, then press **View results**.")
+        return
+
+    v = board.copy()
+    if grade:
+        v = v[v["Grade"] == grade]
+    if stream is not None:
+        v = v[v["Stream"] == stream]
+    if v.empty:
+        st.info("No marks for this selection yet.")
+        return
+    v = v.sort_values(["Average %", "Student"], ascending=[False, True])
+    v["_r"] = v["Average %"].rank(ascending=False, method="min")
+    n = len(v)
+    v["Position"] = [_pos_label(r, f"{int(r)}/{n}") for r in v["_r"]]
+    v["Level"] = [level_for(p, g) for p, g in zip(v["Average %"], v["Grade"])]
+
+    subs = [s["name"] for s in subjects]          # every subject on the school's list, marked or not
+    for name in subs:
+        if name not in v.columns:
+            v[name] = None
+    show = ["Position", "Student", "Grade", "Stream"] + subs + ["Average %", "Level"]
+
+    if scope == "Whole school":
+        where = "Whole school"
+    elif stream is not None:
+        where = class_label(grade, stream)
+    else:
+        where = grade
+    term_txt = "Whole year" if term == "All" else term
+    st.markdown(f"#### {where} · {year} · {term_txt}")
+
+    avg = v["Average %"]
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Learners", n)
+    k2.metric("Mean", f"{avg.mean():.1f}%")
+    k3.metric("Highest", f"{avg.max():g}%")
+    k4.metric("Lowest", f"{avg.min():g}%")
+
+    st.dataframe(v[show], use_container_width=True, hide_index=True)
+    st.caption(level_legend())
+
+    st.markdown("##### Subject performance")
+    rows = []
+    for name in subs:
+        vals = pd.to_numeric(v[name], errors="coerce")
+        tally: dict = {}
+        for p, g in zip(vals, v["Grade"]):
+            if pd.notna(p):
+                code = level_for(p, g)
+                tally[code] = tally.get(code, 0) + 1
+        rows.append({"Subject": name, "Learners marked": int(vals.notna().sum()),
+                     "Mean %": round(float(vals.mean()), 1) if vals.notna().any() else None,
+                     "Levels": " · ".join(f"{c} ×{k}" for c, k in tally.items())})
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    st.download_button("⬇️ Download results (CSV)", v[show].to_csv(index=False).encode(),
+                       f"results_{where}_{year}_{term_txt}.csv".replace(" ", "_"), "text/csv")
+
+
+# ---------------------------------------------------------------------------
+# Messaging: owner <-> schools, saved in the app (table: messages)
+# ---------------------------------------------------------------------------
+def post_to_schools(school_ids: list, body: str, title: str = "") -> bool:
+    """Owner posts a notice to each selected school's inbox (in-app, no SMS)."""
+    rows = [{"school_id": sid, "sender_role": "owner", "title": title.strip() or None,
+             "sender": st.session_state.user["username"], "body": body.strip()} for sid in school_ids]
+    return safe(lambda: sb.table("messages").insert(rows).execute(), "Could not post messages") is not None
+
+
+def _bubbles(msgs: list):
+    for m in msgs:
+        who = "assistant" if m["sender_role"] == "owner" else "user"
+        with st.chat_message(who):
+            st.markdown(f"**{html.escape(m['sender'])}** · {str(m['created_at'])[:16].replace('T', ' ')}")
+            if m.get("title"):
+                st.markdown(f"##### 📌 {html.escape(m['title'])}")
+            st.write(m["body"])
+
+
+def render_school_messages(school_id: str, username: str):
+    """School inbox: messages from the owner, plus a reply box."""
+    st.subheader("Inbox")
+    msgs = safe(lambda: sb.table("messages").select("*").eq("school_id", school_id)
+                .order("created_at").execute().data, "Could not load messages") or []
+    if any(m["sender_role"] == "owner" and not m["read_by_school"] for m in msgs):
+        safe(lambda: sb.table("messages").update({"read_by_school": True}).eq("school_id", school_id)
+             .eq("sender_role", "owner").execute(), "Could not mark messages read")
+    if not msgs:
+        st.info("No messages yet.")
+    else:
+        _bubbles(msgs[-50:])
+    with st.form("school_reply", clear_on_submit=True):
+        body = st.text_area("Write to the owner", max_chars=1000)
+        if st.form_submit_button("Send") and body.strip():
+            if safe(lambda: sb.table("messages").insert({
+                    "school_id": school_id, "sender_role": "school",
+                    "sender": username, "body": body.strip()}).execute(), "Could not send") is not None:
+                st.rerun()
+
+
+def render_owner_conversations():
+    """Owner view: pick a school, read its messages, reply."""
+    schools = sb.table("schools").select("id,name").execute().data or []
+    if not schools:
+        st.info("No schools registered yet.")
+        return
+    sname = {s["id"]: s["name"] for s in schools}
+    new = safe(lambda: sb.table("messages").select("school_id").eq("sender_role", "school")
+               .eq("read_by_owner", False).execute().data, "Could not check new messages") or []
+    unread: dict = {}
+    for r in new:
+        unread[r["school_id"]] = unread.get(r["school_id"], 0) + 1
+    sid = st.selectbox("School", list(sname), key="oc_school",
+                       format_func=lambda i: sname[i] + (f"  ·  {unread[i]} new" if unread.get(i) else ""))
+    msgs = safe(lambda: sb.table("messages").select("*").eq("school_id", sid)
+                .order("created_at").execute().data, "Could not load messages") or []
+    if unread.get(sid):
+        safe(lambda: sb.table("messages").update({"read_by_owner": True}).eq("school_id", sid)
+             .eq("sender_role", "school").execute(), "Could not mark messages read")
+    if not msgs:
+        st.info("No messages with this school yet.")
+    else:
+        _bubbles(msgs[-50:])
+    with st.form("owner_reply", clear_on_submit=True):
+        body = st.text_area(f"Message to {sname[sid]}", max_chars=1000)
+        if st.form_submit_button("Send") and body.strip():
+            if post_to_schools([sid], body):
+                st.rerun()
+
+
+def unread_count(role: str, school_id) -> int:
+    """Unread messages for the signed-in user (owner: replies from schools; school: notices from owner)."""
+    try:
+        q = sb.table("messages").select("id", count="exact")
+        if role == "SuperAdmin":
+            q = q.eq("sender_role", "school").eq("read_by_owner", False)
+        else:
+            q = q.eq("school_id", school_id).eq("sender_role", "owner").eq("read_by_school", False)
+        return q.execute().count or 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _owner_composer():
+    """Owner sends a notice to all schools or chosen schools (appears in each school's inbox)."""
+    schools = sb.table("schools").select("id,name").execute().data or []
+    sname = {s["id"]: s["name"] for s in schools}
+    st.markdown("##### ✍️ Send a notice")
+    with st.form("notice_form", clear_on_submit=True):
+        aud = st.radio("Send to", ["All schools", "Selected schools"], horizontal=True)
+        picks = st.multiselect("Schools", list(sname), format_func=lambda i: sname[i])
+        title = st.text_input("Title (optional)", placeholder="e.g. Half-term holiday notice")
+        body = st.text_area("Notice", max_chars=1000)
+        if st.form_submit_button("📨 Send notice"):
+            targets = list(sname) if aud == "All schools" else picks
+            if not body.strip():
+                st.error("Write the notice first.")
+            elif not targets:
+                st.error("Choose at least one school.")
+            elif post_to_schools(targets, body, title):
+                st.success(f"Notice sent to {len(targets)} school(s).")
+
+
+def render_messages_page(role: str, school_id, username: str):
+    """The Messages page opened from the envelope icon. Notices and replies stay inside the app."""
+    if st.button("← Back to dashboard", key="msg_back"):
+        st.session_state.view = None
+        st.rerun()
+    if role == "SuperAdmin":
+        t_send, t_conv = st.tabs(["✍️ Send notice", "💬 Conversations"])
+        with t_send:
+            _owner_composer()
+        with t_conv:
+            render_owner_conversations()
+    else:
+        render_school_messages(school_id, username)
+
+
 def hero(title: str, subtitle: str = "", cls: str = ""):
     st.markdown(f'<div class="hero {cls}"><h1>{title}</h1><p>{subtitle}</p></div>', unsafe_allow_html=True)
 
@@ -2095,13 +2345,24 @@ with st.sidebar:
         st.session_state.user = None
         st.rerun()
 
+with st.sidebar:
+    n_new = unread_count(role, school_id)
+    if st.button(f"✉️ Messages  ({n_new} new)" if n_new else "✉️ Messages", use_container_width=True,
+                 type="primary" if st.session_state.get("view") == "messages" else "secondary", key="open_msgs"):
+        st.session_state.view = "messages"
+        st.rerun()
+
+if st.session_state.get("view") == "messages":
+    render_messages_page(role, school_id, user["username"])
+    st.stop()
+
 hero("🏫 School Management System", f"Welcome back, {user['username']} · your data is stored securely in the cloud")
 
 # ====================== SUPER ADMIN ======================
 if role == "SuperAdmin":
     st.header("Owner Control Panel")
     st.caption("Full oversight of every school on the platform.")
-    t1, t2, t3, t4 = st.tabs(["Schools", "Admins", "Requests", "Message Schools"])
+    t1, t2, t3, t4, t5 = st.tabs(["Schools", "Admins", "Requests", "Message Schools", "Conversations"])
 
     with t1:
         schools = sb.table("schools").select("*").execute().data or []
@@ -2201,13 +2462,21 @@ if role == "SuperAdmin":
             if manual:
                 recipients += [normalize_phone(x) for x in manual.split(",") if x.strip()]
             recipients = sorted(set(r for r in recipients if r))
-            if st.button(f"📨 Send to {len(recipients)} recipient(s)", type="primary",
+            ca, cb = st.columns(2)
+            if ca.button(f"💬 Post to {len(target)} school inbox(es)", disabled=not (message.strip() and target),
+                         key="owner_post"):
+                if post_to_schools(target, message):
+                    st.success("Posted to the school inboxes.")
+            if cb.button(f"📱 Send SMS to {len(recipients)} recipient(s)", type="primary",
                          disabled=not (message.strip() and recipients), key="owner_sms_send"):
                 result = send_bulk_sms(recipients, message)
                 if result["success"]:
-                    st.success(f"Message sent to {len(recipients)} recipient(s).")
+                    st.success(f"SMS sent to {len(recipients)} recipient(s).")
                 else:
                     st.error(result["error"])
+
+    with t5:
+        render_owner_conversations()
 
 # ====================== SCHOOL ADMIN ======================
 else:
@@ -2222,7 +2491,7 @@ else:
     st.markdown(f'<span class="badge">🏫 {html.escape(school[0]["name"])} · {html.escape(school[0]["level"])}</span>', unsafe_allow_html=True)
 
     tabs = st.tabs(["🏠 Dashboard", "🎓 Students", "👩‍🏫 Teachers", "🗓️ Attendance", "📝 Grading",
-                    "🎯 KNEC Projects", "💻 Online Classes", "💬 SMS"])
+                    "🎯 KNEC Projects", "💻 Online Classes", "💬 Messages"])
 
     with tabs[0]:
         render_dashboard(school_id)
@@ -2280,6 +2549,8 @@ else:
         render_online(school_id, school[0]["name"], user["username"])
 
     with tabs[7]:
+        render_school_messages(school_id, user["username"])
+        st.divider()
         st.subheader("Bulk SMS")
         message = st.text_area("Message")
         studs = sb.table("students").select("phone").eq("school_id", school_id).execute().data
