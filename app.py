@@ -1129,9 +1129,15 @@ def _ms_norm(s) -> str:
     return re.sub(r"\s+", " ", str(s or "")).strip().lower()
 
 
-def _ms_template(title: str, cols: list, maxes: dict, roster: list) -> bytes:
-    from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Font, PatternFill
+def _ms_template(title: str, cols: list, maxes: dict, roster: list):
+    """-> (bytes, extension, mime). Falls back to CSV when openpyxl is not installed."""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+    except ImportError:
+        rows = [[title], [], ["Student", "Stream"] + cols, [MS_MAX_ROW, ""] + [maxes.get(c) for c in cols]]
+        rows += [[x["name"], normalize_stream(x.get("stream")) or ""] + [None] * len(cols) for x in roster]
+        return pd.DataFrame(rows).to_csv(index=False, header=False).encode("utf-8-sig"), "csv", "text/csv"
     wb = Workbook()
     ws = wb.active
     ws.title = "Mark sheet"
@@ -1152,7 +1158,7 @@ def _ms_template(title: str, cols: list, maxes: dict, roster: list) -> bytes:
     ws.freeze_panes = "C6"
     buf = io.BytesIO()
     wb.save(buf)
-    return buf.getvalue()
+    return buf.getvalue(), "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def _ms_read_upload(f, cols: list, roster: list):
@@ -1350,12 +1356,12 @@ def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level
     can_post = admin or _covers(e_rules, sub, grade, stream)
     can_amend = admin or _covers(a_rules, sub, grade, stream)
     try:
-        lk = sb.table("mark_locks").select("*").eq("school_id", school_id).eq("subject_id", sub) \
-            .eq("grade", grade).eq("term", term).eq("year", year).eq("task_type", ttype).execute().data or []
+        lk = [r for r in load("mark_locks", school_id) if r["subject_id"] == sub and r["grade"] == grade
+              and r["term"] == term and r["year"] == year and r["task_type"] == ttype]
         lock_ok = True
     except Exception:  # noqa: BLE001
         lk, lock_ok = [], False
-        st.caption("⚠️ Run schema_locks.sql in Supabase to enable confirm/lock.")
+        st.caption("⚠️ Confirm/lock is off: run schema_locks.sql once in the Supabase SQL Editor.")
     lstreams = {r["stream"] for r in lk}
     locked = "" in lstreams or (stream in lstreams) or (
         stream == "All streams" and bool(streams) and set(streams) <= lstreams)
@@ -1421,6 +1427,7 @@ def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level
             if safe(lambda: sb.table("mark_locks").delete().eq("school_id", school_id)
                     .eq("subject_id", sub).eq("grade", grade).eq("term", term).eq("year", year)
                     .eq("task_type", ttype).execute(), "Could not reopen") is not None:
+                refresh()
                 st.rerun()
         if do_post or do_conf:
             if _ms_save(school_id, ctx, edited.reset_index(drop=True), old, tmap, remove_ok):
@@ -1430,6 +1437,7 @@ def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level
                          "confirmed_at": datetime.now(timezone.utc).isoformat()},
                         on_conflict="school_id,subject_id,grade,stream,term,year,task_type").execute(),
                         "Marks saved but could not be locked")
+                    refresh()
                 st.rerun()
     if live:
         st.markdown("##### Results preview")
@@ -1441,10 +1449,13 @@ def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level
                    "upload it here and the OUT OF row and every mark are checked and saved in one go.")
         title = f"{sub_name[sub]} · {class_label(grade_label(grade), '' if stream == 'All streams' else stream)} · {term} {year}"
         maxes = {cn: float(mx[cn]) for cn in cols if pd.notna(mx[cn]) and mx[cn] > 0}
-        st.download_button("⬇️ Download Excel sheet", _ms_template(title, cols, maxes, roster),
-                           file_name=f"{_slug(sub_name[sub])}-{_slug(grade)}-{_slug(term)}-{year}.xlsx",
-                           key=f"{kp}_ms_dl_{sub}_{grade}_{term}_{year}_{stream}",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        dlk = f"{kp}_ms_dl_{sub}_{grade}_{term}_{year}_{stream}"
+        if st.button("📄 Prepare sheet for download", key=dlk + "_prep"):
+            st.session_state[dlk] = _ms_template(title, cols, maxes, roster)
+        if dlk in st.session_state:
+            data_, ext_, mime_ = st.session_state[dlk]
+            st.download_button(f"⬇️ Download .{ext_}", data_, mime=mime_, key=dlk,
+                               file_name=f"{_slug(sub_name[sub])}-{_slug(grade)}-{_slug(term)}-{year}.{ext_}")
         up = st.file_uploader("Upload the filled sheet (.xlsx or .csv)", type=["xlsx", "csv"], disabled=not can_edit,
                               key=f"{kp}_ms_up_{sub}_{grade}_{term}_{year}_{stream}")
         if up is not None:
