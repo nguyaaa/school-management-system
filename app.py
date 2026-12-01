@@ -51,9 +51,14 @@ def get_supabase() -> Client:
     if not SUPABASE_URL or not SUPABASE_KEY:
         st.error("Supabase not configured. Set SUPABASE_URL and SUPABASE_KEY in secrets.")
         st.stop()
+    return _client()
+
+@st.cache_resource(show_spinner=False)
+def _client() -> Client:
     return create_client(SUPABASE_URL, SUPABASE_KEY)
 
 sb = get_supabase()
+fragment = getattr(st, "fragment", lambda f: f)   # partial reruns: widgets inside don't reload the whole app
 
 def hash_password(password: str, salt: str | None = None) -> str:
     salt = salt or os.urandom(16).hex()
@@ -79,18 +84,27 @@ def seed_if_empty():
     ]
     sb.table("schools").insert(schools).execute()
 
+    import secrets
+    _pw = {k: secrets.token_urlsafe(9) for k in ("superadmin", "admin_primary", "admin_jss", "admin_senior")}
+    st.session_state["seed_passwords"] = _pw
+
     def hp(p):
         return hash_password(p)
 
     users = [
-        {"username": "superadmin", "password_hash": hp("super123"), "role": "SuperAdmin", "school_id": None},
-        {"username": "admin_primary", "password_hash": hp("admin123"), "role": "SchoolAdmin", "school_id": "sch001"},
-        {"username": "admin_jss", "password_hash": hp("admin123"), "role": "SchoolAdmin", "school_id": "sch002"},
-        {"username": "admin_senior", "password_hash": hp("admin123"), "role": "SchoolAdmin", "school_id": "sch003"},
+        {"username": "superadmin", "password_hash": hp(_pw["superadmin"]), "role": "SuperAdmin", "school_id": None},
+        {"username": "admin_primary", "password_hash": hp(_pw["admin_primary"]), "role": "SchoolAdmin", "school_id": "sch001"},
+        {"username": "admin_jss", "password_hash": hp(_pw["admin_jss"]), "role": "SchoolAdmin", "school_id": "sch002"},
+        {"username": "admin_senior", "password_hash": hp(_pw["admin_senior"]), "role": "SchoolAdmin", "school_id": "sch003"},
     ]
     sb.table("users").insert(users).execute()
 
-seed_if_empty()
+if not st.session_state.get("_seeded"):
+    seed_if_empty()
+    st.session_state["_seeded"] = True
+if st.session_state.get("seed_passwords"):
+    st.warning("First run: demo accounts created. Save these passwords now; they are shown once.")
+    st.json(st.session_state["seed_passwords"])
 
 # ---------------------------------------------------------------------------
 # SMS (Africa's Talking)
@@ -169,7 +183,7 @@ def level_legend() -> str:
     return f"Grades 1–6: {four}  |  Grades 7–9: {eight}"
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def load(table: str, sid: str) -> list:
     """Cached read of a whole table for one school (cuts repeated DB calls)."""
     return sb.table(table).select("*").eq("school_id", sid).execute().data or []
@@ -177,6 +191,15 @@ def load(table: str, sid: str) -> list:
 
 def refresh():
     load.clear()
+
+
+def load_ok(table: str, sid: str, msg: str) -> list:
+    """Cached read with a friendly error."""
+    try:
+        return load(table, sid)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"{msg}: {e}")
+        return []
 
 
 def safe(fn, msg: str):
@@ -1245,7 +1268,20 @@ def _ms_save(school_id, ctx, frame, old, tmap, remove_ok):
     return good
 
 
-def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level=""):
+def _covers(rules, sub, grade, stream) -> bool:
+    """Do these rules cover this exact sheet? 'All streams' needs a rule that spans every stream."""
+    if rules is None:
+        return True
+    return _rule_full(rules, sub, grade) if stream == "All streams" else _rule_ok(rules, sub, grade, stream)
+
+
+def _lock_key(ctx, stream) -> dict:
+    return {"subject_id": ctx["sub"], "grade": ctx["grade"], "term": ctx["term"], "year": ctx["year"],
+            "task_type": ctx["ttype"], "stream": "" if stream == "All streams" else stream}
+
+
+@fragment
+def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level="", edit_rules=None, amend_rules=None):
     """kind = 'KNEC Project' or 'Grading' (class tasks, tests, exams, assignments)."""
     knec = kind == "KNEC Project"
     sub_name = {s["id"]: s["name"] for s in subjects}
@@ -1275,6 +1311,9 @@ def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level
     year = int(c[1].number_input("Year", 2020, 2100, date.today().year, key=f"{kp}_ms_year"))
     grade = c[2].selectbox("Grade", grades, key=f"{kp}_ms_grade", format_func=lambda g: f"{grade_label(g)} ({cnt[g]})")
     subs_ok = [sid for sid in sub_name if _rule_ok(rules, sid, grade)]
+    if not subs_ok:
+        st.info("You have no subjects assigned in this grade.")
+        return
     sub = c[3].selectbox("Subject", subs_ok, key=f"{kp}_ms_sub", format_func=lambda i: sub_name[i])
     if knec:
         ttype, prefix = "KNEC Project", "Task"
@@ -1304,6 +1343,30 @@ def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level
     cols = [f"{prefix} {i}" for i in range(1, n + 1)]
     ctx = {"cols": cols, "prefix": prefix, "ttype": ttype, "sub": sub, "grade": grade, "term": term,
            "year": year, "msg": f"{kp}_ms_msg"}
+    # --- confirmation lock: posted sheets stay editable; confirmed ones only the class teacher (or admin) may amend
+    admin = rules is None
+    e_rules = rules if edit_rules is None else edit_rules
+    a_rules = [] if amend_rules is None else amend_rules
+    can_post = admin or _covers(e_rules, sub, grade, stream)
+    can_amend = admin or _covers(a_rules, sub, grade, stream)
+    try:
+        lk = sb.table("mark_locks").select("*").eq("school_id", school_id).eq("subject_id", sub) \
+            .eq("grade", grade).eq("term", term).eq("year", year).eq("task_type", ttype).execute().data or []
+        lock_ok = True
+    except Exception:  # noqa: BLE001
+        lk, lock_ok = [], False
+        st.caption("⚠️ Run schema_locks.sql in Supabase to enable confirm/lock.")
+    lstreams = {r["stream"] for r in lk}
+    locked = "" in lstreams or (stream in lstreams) or (
+        stream == "All streams" and bool(streams) and set(streams) <= lstreams)
+    lock_row = next((r for r in lk if r["stream"] in ("", stream)), None)
+    can_edit = (can_amend or can_post) if not locked else can_amend
+    if locked:
+        who = (lock_row or {}).get("confirmed_by") or "the teacher"
+        st.warning(f"🔒 Confirmed by {who}. " + ("You can amend it as class teacher." if can_edit
+                   else "Only the class teacher can amend it now."))
+    elif not can_edit:
+        st.info("View only - you are not assigned to enter marks for this class.")
     rows = safe(lambda: sb.table("task_scores").select("task_id,student_id,marks")
                 .in_("task_id", [t["id"] for t in pool]).execute().data, "Could not load marks") if pool else []
     old = {(r["task_id"], r["student_id"]): float(r["marks"]) for r in (rows or [])}
@@ -1325,7 +1388,8 @@ def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level
                "Marks above the OUT OF are rejected on save.")
     edited = st.data_editor(
         pd.DataFrame(data), key=f"{kp}_ms_{ttype}_{sub}_{grade}_{term}_{year}_{stream}_{n}", hide_index=True,
-        use_container_width=True, disabled=["student_id", "Student", "Stream"], column_config=cfg,
+        use_container_width=True, disabled=True if not can_edit else ["student_id", "Student", "Stream"],
+        column_config=cfg,
         height=min(640, 80 + 35 * (len(roster) + 1)))
 
     # live results (percent uses only the tasks that have an OUT OF)
@@ -1342,18 +1406,37 @@ def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level
         m4.metric("Highest", f"{pct.max():g}%" if pct.notna().any() else "-")
     removals = [cn for cn in cols if cn in tmap and not (pd.notna(mx[cn]) and mx[cn] > 0)]
     remove_ok = True
-    if removals:
+    if removals and can_edit:
         remove_ok = st.checkbox(f"Remove {', '.join(removals)} (deletes any marks entered for them)",
                                 key=f"{kp}_ms_rm_{sub}_{grade}_{term}_{year}")
-    if st.button("💾 Save mark sheet", type="primary", key=f"{kp}_ms_save_{sub}_{grade}_{term}_{year}_{stream}"):
-        if _ms_save(school_id, ctx, edited.reset_index(drop=True), old, tmap, remove_ok):
-            st.rerun()
+    if can_edit:
+        by = (st.session_state.get("user") or {}).get("username", "")
+        b1, b2, b3 = st.columns([1, 1, 1])
+        k0 = f"{kp}_ms_{{}}_{sub}_{grade}_{term}_{year}_{stream}"
+        do_post = b1.button("💾 Save amendments" if locked else "💾 Save & post (editable)", type="primary",
+                            key=k0.format("save"))
+        do_conf = b2.button("✅ Confirm & lock", key=k0.format("conf"), disabled=locked or not lock_ok,
+                            help="After confirming, only the class teacher can change these marks.")
+        if locked and can_amend and lock_ok and b3.button("🔓 Reopen for editing", key=k0.format("open")):
+            if safe(lambda: sb.table("mark_locks").delete().eq("school_id", school_id)
+                    .eq("subject_id", sub).eq("grade", grade).eq("term", term).eq("year", year)
+                    .eq("task_type", ttype).execute(), "Could not reopen") is not None:
+                st.rerun()
+        if do_post or do_conf:
+            if _ms_save(school_id, ctx, edited.reset_index(drop=True), old, tmap, remove_ok):
+                if do_conf:
+                    safe(lambda: sb.table("mark_locks").upsert(
+                        {"school_id": school_id, **_lock_key(ctx, stream), "confirmed_by": by,
+                         "confirmed_at": datetime.now(timezone.utc).isoformat()},
+                        on_conflict="school_id,subject_id,grade,stream,term,year,task_type").execute(),
+                        "Marks saved but could not be locked")
+                st.rerun()
     if live:
         st.markdown("##### Results preview")
         st.dataframe(res, use_container_width=True, hide_index=True)
         st.caption("Levels: " + level_legend())
 
-    with st.expander("📥 Teacher sheet - download, fill offline, upload"):
+    with st.expander("📥 Teacher sheet - download, fill offline, upload", expanded=False):
         st.caption("Give each teacher the sheet for their own subject. They fill it in Excel and send it back; "
                    "upload it here and the OUT OF row and every mark are checked and saved in one go.")
         title = f"{sub_name[sub]} · {class_label(grade_label(grade), '' if stream == 'All streams' else stream)} · {term} {year}"
@@ -1362,7 +1445,7 @@ def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level
                            file_name=f"{_slug(sub_name[sub])}-{_slug(grade)}-{_slug(term)}-{year}.xlsx",
                            key=f"{kp}_ms_dl_{sub}_{grade}_{term}_{year}_{stream}",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        up = st.file_uploader("Upload the filled sheet (.xlsx or .csv)", type=["xlsx", "csv"],
+        up = st.file_uploader("Upload the filled sheet (.xlsx or .csv)", type=["xlsx", "csv"], disabled=not can_edit,
                               key=f"{kp}_ms_up_{sub}_{grade}_{term}_{year}_{stream}")
         if up is not None:
             frame, problems = safe(lambda: _ms_read_upload(up, cols, roster), "Could not read the file") or (None, [])
@@ -2080,7 +2163,13 @@ def read_upload(f, sheet_key: str) -> pd.DataFrame:
         except UnicodeDecodeError:
             df = pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False, encoding="latin-1")
     else:
-        xl = pd.ExcelFile(io.BytesIO(data))
+        try:
+            xl = pd.ExcelFile(io.BytesIO(data))
+        except ImportError:
+            st.error("Excel files cannot be read on this server yet (the 'openpyxl' package is missing). "
+                     "Please upload the **.csv** version of your list instead - in Excel use "
+                     "File > Save As > CSV. Or add `openpyxl` to requirements.txt and restart the app.")
+            st.stop()
         sheet = xl.sheet_names[0]
         if len(xl.sheet_names) > 1:
             sheet = st.selectbox("Sheet", xl.sheet_names, key=sheet_key)
@@ -2631,7 +2720,7 @@ _WORDS = {"one": 1, "two": 2, "three": 3, "four": 4}
 
 TEACHER_ROLES = {
     "Subject Teacher": "Enters marks and sees analysis for the subjects and classes assigned to them.",
-    "Class Teacher": "Sees every subject's results and analysis for their own class (view only).",
+    "Class Teacher": "Sees every subject's results for their own class and is the only one who can amend marks after a subject teacher confirms them.",
     "Head of Department": "Enters marks and sees analysis for their subjects across all classes.",
     "Exams Officer": "Enters and corrects marks for every subject and class; sees all analysis.",
     "Deputy Principal": "Sees all analysis and rankings across the school (view only).",
@@ -2725,16 +2814,15 @@ def _assign_df(assigns, teachers, subj):
                          for a in assigns])
 
 
+@fragment
 def render_teachers_admin(school_id: str, school: dict):
     subjects = load("subjects", school_id)
     students = load("students", school_id)
     subj = {s["id"]: s["name"] for s in subjects}
-    teachers = safe(lambda: sb.table("teachers").select("*").eq("school_id", school_id).execute().data,
-                    "Could not load teachers") or []
-    assigns = safe(lambda: sb.table("teacher_assignments").select("*").eq("school_id", school_id).execute().data,
-                   "Run schema_teachers.sql in Supabase first - teacher assignments are not set up yet") or []
-    users = safe(lambda: sb.table("users").select("username,teacher_id").eq("school_id", school_id).execute().data,
-                 "Could not load logins") or []
+    teachers = load_ok("teachers", school_id, "Could not load teachers")
+    assigns = load_ok("teacher_assignments", school_id,
+                      "Run schema_teachers.sql in Supabase first - teacher assignments are not set up yet")
+    users = load_ok("users", school_id, "Could not load logins")
     login_of = {u["teacher_id"]: u["username"] for u in users if u.get("teacher_id")}
     msg = st.session_state.pop("tch_msg", None)
     if msg:
@@ -2743,30 +2831,72 @@ def render_teachers_admin(school_id: str, school: dict):
     st.caption(" · ".join(f"**{k}** - {v}" for k, v in TEACHER_ROLES.items()))
     t_add, t_roles, t_assign, t_login = st.tabs(["➕ Add teacher", "🎭 Roles", "🧭 Subjects & classes", "🔑 Logins"])
 
+    cstreams = load_ok("class_streams", school_id, "Could not load streams")
+
+    def streams_of(grades_):
+        out = set()
+        for g_ in grades_:
+            out |= set(streams_for(g_, cstreams, [dict(x, grade=normalize_grade(x.get("grade"))) for x in students]))
+        return sorted(out)
+
     with t_add:
-        with st.form("add_teacher", clear_on_submit=True):
-            c1, c2 = st.columns(2)
-            name = c1.text_input("Teacher's name")
-            subs_t = c2.multiselect("Subject(s) they teach", list(subj), format_func=lambda i: subj[i])
-            roles = st.multiselect("Designated roles in the school", list(TEACHER_ROLES), default=["Subject Teacher"])
-            c3, c4 = st.columns(2)
-            uname = c3.text_input("Login username (optional)")
-            pwd = c4.text_input("Password (optional)", type="password")
-            if st.form_submit_button("Add teacher", type="primary") and name.strip():
-                tid = str(uuid.uuid4())[:8]
-                ok = safe(lambda: sb.table("teachers").insert({
-                    "id": tid, "school_id": school_id, "name": name.strip(),
-                    "subject": ", ".join(subj[i] for i in subs_t), "roles": ",".join(roles or ["Subject Teacher"])}).execute(),
-                    "Could not add the teacher (has schema_teachers.sql been run?)")
-                if ok is not None and uname.strip() and pwd:
-                    safe(lambda: sb.table("users").insert({
-                        "username": uname.strip(), "password_hash": hash_password(pwd), "role": "Teacher",
-                        "school_id": school_id, "teacher_id": tid}).execute(),
-                        "Teacher saved, but the login could not be created (username may already exist)")
-                if ok is not None:
+        n_t = st.session_state.get("tch_n", 0)
+        with st.expander("➕ Add subjects (type several, comma-separated)", expanded=not subj):
+            new_subj = st.text_input("Subjects", key=f"at_newsub_{n_t}", placeholder="Mathematics, English, Kiswahili")
+            if st.button("Add subjects", key=f"at_newsub_go_{n_t}"):
+                have_n = {v.strip().lower() for v in subj.values()}
+                names = [x.strip() for x in new_subj.split(",") if x.strip() and x.strip().lower() not in have_n]
+                if names and safe(lambda: sb.table("subjects").insert(
+                        [{"school_id": school_id, "name": x} for x in dict.fromkeys(names)]).execute(),
+                        "Could not add subjects") is not None:
                     refresh()
-                    st.session_state["tch_msg"] = f"Added {name.strip()}."
+                    st.session_state["tch_msg"] = f"Added {len(names)} subject(s)."
                     st.rerun()
+        c1, c2 = st.columns(2)
+        name = c1.text_input("Teacher's name", key=f"at_name_{n_t}")
+        subs_t = c2.multiselect("Subject(s) they teach", list(subj), format_func=lambda i: subj[i], key=f"at_subs_{n_t}")
+        c3, c4 = st.columns(2)
+        gr_t = c3.multiselect("Class(es) they teach it in", school_grades(), format_func=grade_label, key=f"at_gr_{n_t}")
+        st_t = c4.multiselect("Stream(s)", ["All streams"] + streams_of(gr_t), default=["All streams"],
+                              key=f"at_st_{n_t}_{len(gr_t)}",
+                              help="Pick the streams (e.g. A, C) this teacher teaches these subjects in, or All streams.")
+        roles = st.multiselect("Designated roles in the school", list(TEACHER_ROLES), default=["Subject Teacher"],
+                               key=f"at_roles_{n_t}")
+        c5, c6 = st.columns(2)
+        uname = c5.text_input("Login username (optional)", key=f"at_un_{n_t}")
+        pwd = c6.text_input("Password (optional)", type="password", key=f"at_pw_{n_t}")
+        pick_st = [""] if (not st_t or "All streams" in st_t) else list(st_t)
+        n_rows = len(subs_t) * len(gr_t) * len(pick_st)
+        if subs_t and gr_t:
+            st.caption(f"This will set {n_rows} teaching assignment(s): each subject in each class, "
+                       f"for {'all streams' if pick_st == [''] else 'streams ' + ', '.join(pick_st)}.")
+        go = st.button("Add teacher", type="primary", key=f"at_go_{n_t}")
+        if go and not name.strip():
+            st.warning("Type the teacher's name first.")
+        if go and uname.strip() and len(pwd) < 6:
+            st.warning("Password must be at least 6 characters.")
+            go = False
+        if go and name.strip():
+            tid = str(uuid.uuid4())[:8]
+            ok = safe(lambda: sb.table("teachers").insert({
+                "id": tid, "school_id": school_id, "name": name.strip(),
+                "subject": ", ".join(subj[i] for i in subs_t), "roles": ",".join(roles or ["Subject Teacher"])}).execute(),
+                "Could not add the teacher (has schema_teachers.sql been run?)")
+            if ok is not None and uname.strip() and pwd:
+                safe(lambda: sb.table("users").insert({
+                    "username": uname.strip(), "password_hash": hash_password(pwd), "role": "Teacher",
+                    "school_id": school_id, "teacher_id": tid}).execute(),
+                    "Teacher saved, but the login could not be created (username may already exist)")
+            if ok is not None and n_rows:
+                safe(lambda: sb.table("teacher_assignments").insert(
+                    [{"school_id": school_id, "teacher_id": tid, "kind": "subject", "subject_id": sid,
+                      "grade": g_, "stream": s_} for sid in subs_t for g_ in gr_t for s_ in pick_st]).execute(),
+                    "Teacher saved, but the subject assignments could not be saved")
+            if ok is not None:
+                refresh()
+                st.session_state["tch_n"] = n_t + 1
+                st.session_state["tch_msg"] = f"Added {name.strip()}."
+                st.rerun()
 
     if not teachers:
         for t in (t_roles, t_assign, t_login):
@@ -2789,6 +2919,7 @@ def render_teachers_admin(school_id: str, school: dict):
             if safe(lambda: sb.table("teachers").update({"roles": ",".join(new),
                                                           "subject": ", ".join(subj[i] for i in new_subs)})
                     .eq("id", pick).execute(), "Could not save") is not None:
+                refresh()
                 st.session_state["tch_msg"] = "Saved."
                 st.rerun()
         st.dataframe(rows.drop(columns="id"), use_container_width=True, hide_index=True)
@@ -2800,26 +2931,28 @@ def render_teachers_admin(school_id: str, school: dict):
                        horizontal=True, key="ta_lvl", format_func=lambda x: f"{x} · {SCHOOL_LEVEL_TXT[x]}")
         c1, c2 = st.columns(2)
         gsel = c1.multiselect("Grades", SCHOOL_LEVELS[lvl], format_func=grade_label, key="ta_grades")
-        sts = sorted({normalize_stream(s.get("stream")) for s in students
-                      if normalize_grade(s.get("grade")) in gsel and normalize_stream(s.get("stream"))})
-        stream = c2.selectbox("Stream", ["All streams"] + sts, key="ta_stream")
+        sts = streams_of(gsel)
+        stream_sel = c2.multiselect("Stream(s)", ["All streams"] + sts, default=["All streams"],
+                                    key=f"ta_stream_{len(gsel)}")
+        st_vals = [""] if (not stream_sel or "All streams" in stream_sel) else list(stream_sel)
         subs = []
         if kind == "Subject teacher":
             subs = st.multiselect("Subjects", list(subj), format_func=lambda i: subj[i], key="ta_subs")
-        n_new = len(gsel) * (len(subs) if kind == "Subject teacher" else 1)
+        n_new = len(gsel) * len(st_vals) * (len(subs) if kind == "Subject teacher" else 1)
         if st.button(f"➕ Assign ({n_new})", disabled=not n_new, key="ta_go"):
-            st_val = "" if stream == "All streams" else stream
             have = {(a["teacher_id"], a["kind"], a.get("subject_id") or "", a.get("grade") or "", a.get("stream") or "")
                     for a in assigns}
             rows = []
             for g in gsel:
-                for sid in (subs if kind == "Subject teacher" else [""]):
-                    k = "subject" if kind == "Subject teacher" else "class"
-                    if (pick, k, sid, g, st_val) not in have:
-                        rows.append({"school_id": school_id, "teacher_id": pick, "kind": k,
-                                     "subject_id": sid or None, "grade": g, "stream": st_val})
+                for st_val in st_vals:
+                    for sid in (subs if kind == "Subject teacher" else [""]):
+                        k = "subject" if kind == "Subject teacher" else "class"
+                        if (pick, k, sid, g, st_val) not in have:
+                            rows.append({"school_id": school_id, "teacher_id": pick, "kind": k,
+                                         "subject_id": sid or None, "grade": g, "stream": st_val})
             if rows and safe(lambda: sb.table("teacher_assignments").insert(rows).execute(),
                              "Could not save the assignments") is not None:
+                refresh()
                 st.session_state["tch_msg"] = f"Saved {len(rows)} assignment(s)."
                 st.rerun()
         adf = _assign_df(assigns, teachers, subj)
@@ -2832,6 +2965,7 @@ def render_teachers_admin(school_id: str, school: dict):
             if gone and st.button("🗑️ Remove selected", key="ta_rm_go"):
                 if safe(lambda: sb.table("teacher_assignments").delete().in_("id", gone).execute(),
                         "Could not remove") is not None:
+                    refresh()
                     st.session_state["tch_msg"] = "Removed."
                     st.rerun()
 
@@ -2852,6 +2986,7 @@ def render_teachers_admin(school_id: str, school: dict):
                         "username": u.strip(), "password_hash": hash_password(p), "role": "Teacher",
                         "school_id": school_id, "teacher_id": pick}).execute(), "Could not create the login")
                 if r is not None:
+                    refresh()
                     st.session_state["tch_msg"] = "Login saved."
                     st.rerun()
         with st.expander("Remove teacher"):
@@ -2893,14 +3028,17 @@ def render_teacher_portal(user: dict):
             st.dataframe(rows.drop(columns=["id", "Teacher"]), use_container_width=True, hide_index=True)
         st.caption("What your roles allow: " + " ".join(f"**{r}** - {TEACHER_ROLES.get(r, '')}" for r in roles))
     with tabs[1]:
-        if not edit:
+        amend = [(None, a.get("grade") or None, a.get("stream") or None) for a in assigns
+                 if a["kind"] == "class" and "Class Teacher" in roles]
+        if not edit and not amend:
             st.info("Your roles do not include entering marks. Ask the admin to make you a Subject Teacher, "
                     "Head of Department or Exams Officer.")
         else:
             kind = st.radio("Assessment", ["Grading", "KNEC Project"], horizontal=True, key="tp_kind",
                             format_func=lambda x: "Class tasks, tests & exams" if x == "Grading" else "KNEC project")
             pool = [t for t in tasks if (t["task_type"] == "KNEC Project") == (kind == "KNEC Project")]
-            _marksheet(school_id, students, subjects, pool, kind, "tp", rules=edit, level=school.get("level", ""))
+            _marksheet(school_id, students, subjects, pool, kind, "tp", rules=edit + amend, edit_rules=edit,
+                       amend_rules=amend, level=school.get("level", ""))
     with tabs[2]:
         if not view:
             st.info("Nothing to analyse yet - you have no assigned subjects or classes.")
@@ -3469,15 +3607,18 @@ if role == "SuperAdmin":
             pwd = st.text_input("Password", type="password")
             schools = sb.table("schools").select("id,name").execute().data
             sid = st.selectbox("School", [s["id"] for s in schools], format_func=lambda i: next(s["name"] for s in schools if s["id"]==i))
-            if st.form_submit_button("Create Admin") and uname:
-                sb.table("users").insert({
-                    "username": uname,
-                    "password_hash": hash_password(pwd),
-                    "role": "SchoolAdmin",
-                    "school_id": sid
-                }).execute()
-                st.success("Admin created.")
-                st.rerun()
+            if st.form_submit_button("Create Admin"):
+                uname = uname.strip()
+                if not uname or len(pwd) < 8:
+                    st.error("Username required and password must be at least 8 characters.")
+                elif safe(lambda: sb.table("users").select("username").eq("username", uname).execute().data,
+                          "Could not check username"):
+                    st.error("That username already exists.")
+                elif safe(lambda: sb.table("users").insert({
+                        "username": uname, "password_hash": hash_password(pwd),
+                        "role": "SchoolAdmin", "school_id": sid}).execute(), "Could not create admin") is not None:
+                    st.success("Admin created.")
+                    st.rerun()
         users = sb.table("users").select("username,role,school_id").execute().data
         st.dataframe(pd.DataFrame(users), use_container_width=True, hide_index=True)
 
@@ -3552,7 +3693,7 @@ else:
         st.error("No school assigned.")
         st.stop()
 
-    school = sb.table("schools").select("*").eq("id", school_id).execute().data
+    school = safe(lambda: sb.table("schools").select("*").eq("id", school_id).execute().data, "Could not load school")
     if not school:
         st.error("School not found.")
         st.stop()
@@ -3572,23 +3713,32 @@ else:
         render_teachers_admin(school_id, school[0])
 
     with tabs[3]:
-        students = sb.table("students").select("id,name").eq("school_id", school_id).execute().data
+        students = safe(lambda: sb.table("students").select("id,name").eq("school_id", school_id).execute().data,
+                        "Could not load students") or []
         if students:
-            with st.form("att"):
-                sid = st.selectbox("Student", [s["id"] for s in students], format_func=lambda i: next(s["name"] for s in students if s["id"]==i))
-                status = st.selectbox("Status", ["Present", "Absent", "Late"])
-                adate = st.date_input("Date", date.today())
-                if st.form_submit_button("Record"):
-                    sb.table("attendance").insert({
-                        "id": str(uuid.uuid4())[:8],
-                        "school_id": school_id,
-                        "student_id": sid,
-                        "date": str(adate),
-                        "status": status
-                    }).execute()
-                    st.success("Recorded")
-                    st.rerun()
-        att = sb.table("attendance").select("*").eq("school_id", school_id).execute().data
+            adate = st.date_input("Date", date.today(), key="att_date")
+            existing = safe(lambda: sb.table("attendance").select("student_id").eq("school_id", school_id)
+                            .eq("date", str(adate)).execute().data, "Could not load attendance") or []
+            done = {r["student_id"] for r in existing}
+            reg = pd.DataFrame([{"id": x["id"], "Student": x["name"], "Status": "Present"}
+                                for x in sorted(students, key=lambda x: x["name"]) if x["id"] not in done])
+            if done:
+                st.caption(f"{len(done)} already recorded for {adate}.")
+            if reg.empty:
+                st.success("Everyone is recorded for this date.")
+            else:
+                edited = st.data_editor(
+                    reg, hide_index=True, key=f"reg_{adate}", disabled=["id", "Student"],
+                    column_config={"id": None, "Status": st.column_config.SelectboxColumn(
+                        options=["Present", "Absent", "Late"], required=True)})
+                if st.button("Save register", type="primary", key="att_save"):
+                    rows = [{"id": str(uuid.uuid4())[:8], "school_id": school_id, "student_id": r["id"],
+                             "date": str(adate), "status": r["Status"]} for _, r in edited.iterrows()]
+                    if safe(lambda: sb.table("attendance").insert(rows).execute(), "Could not save register") is not None:
+                        st.success(f"Saved {len(rows)} records.")
+                        st.rerun()
+        att = safe(lambda: sb.table("attendance").select("*").eq("school_id", school_id)
+                   .order("date", desc=True).limit(500).execute().data, "Could not load attendance")
         if att:
             st.dataframe(pd.DataFrame(att), use_container_width=True, hide_index=True)
 
@@ -3619,7 +3769,12 @@ else:
         manual = st.text_input("Or comma-separated numbers")
         recipients = selected[:]
         if manual:
-            recipients += [x.strip() for x in manual.split(",") if x.strip()]
-        if st.button("Send SMS") and message and recipients:
+            recipients += [normalize_phone(x) for x in manual.split(",") if x.strip()]
+        recipients = sorted(set(r for r in recipients if r))
+        st.caption(f"{len(recipients)} recipient(s).")
+        if st.button("Send SMS", type="primary", disabled=not (message.strip() and recipients), key="admin_sms_send"):
             result = send_bulk_sms(recipients, message, school_id)
-            st.success("Sent!") if result["success"] else st.error(result["error"])
+            if result["success"]:
+                st.success(f"SMS sent to {len(recipients)} recipient(s).")
+            else:
+                st.error(result["error"])
