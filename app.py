@@ -24,7 +24,22 @@ import streamlit as st
 import streamlit.components.v1 as components
 from supabase import create_client, Client
 
-st.set_page_config(page_title="School Management System", layout="wide", page_icon="🏫")
+def _favicon():
+    try:
+        from PIL import Image, ImageDraw
+        im = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        d.polygon([(64, 6), (112, 34), (112, 94), (64, 122), (16, 94), (16, 34)], fill=(79, 70, 229, 255))
+        d.polygon([(64, 92), (52, 84), (26, 88), (26, 50), (52, 46), (64, 54), (76, 46), (102, 50), (102, 88), (76, 84)],
+                  fill=(255, 255, 255, 255))
+        d.line([(32, 70), (48, 70), (54, 58), (62, 82), (70, 50), (78, 70), (96, 70)], fill=(79, 70, 229, 255), width=5,
+               joint="curve")
+        return im
+    except Exception:  # noqa: BLE001
+        return "🎓"
+
+
+st.set_page_config(page_title="ElimuPulse - School Management", layout="wide", page_icon=_favicon())
 
 # ---------------------------------------------------------------------------
 # Supabase
@@ -133,7 +148,8 @@ def grade_number(grade) -> int:
 
 
 def is_jss(grade) -> bool:
-    return str(grade or "").startswith("Grade") and grade_number(grade) >= 7
+    g = str(grade or "")
+    return (g.startswith("Grade") and grade_number(g) >= 7) or g.startswith("Form")
 
 
 def level_for(pct, grade=None) -> str:
@@ -199,16 +215,18 @@ def render_grades(school_id: str, level: str = ""):
     tasks = [t for t in load("assessment_tasks", school_id) if t["task_type"] != "KNEC Project"]
 
     hero("📝 Grading Hub", "Subjects, class tasks, tests and exams · marks, reports and rankings", "grading")
-    tabs = st.tabs(["📚 Subjects & Tasks", "✏️ Enter Marks", "🧾 Results", "📊 Reports", "🏆 Rankings"])
+    tabs = st.tabs(["📋 Mark Sheet", "📚 Subjects & Tasks", "✏️ Enter Marks", "🧾 Results", "📊 Reports", "🏆 Rankings"])
     with tabs[0]:
-        _tab_subjects_tasks(school_id, subjects, tasks, level)
+        _marksheet(school_id, students, subjects, tasks, "Grading", "gr", level=level)
     with tabs[1]:
-        _tab_marks(school_id, students, subjects, tasks)
+        _tab_subjects_tasks(school_id, subjects, tasks, level)
     with tabs[2]:
-        _tab_results(school_id, students, subjects, tasks)
+        _tab_marks(school_id, students, subjects, tasks)
     with tabs[3]:
-        _tab_reports(school_id, students, subjects, tasks, kp="rp")
+        _tab_results(school_id, students, subjects, tasks)
     with tabs[4]:
+        _tab_reports(school_id, students, subjects, tasks, kp="rp")
+    with tabs[5]:
         _tab_rankings(school_id, students, subjects, tasks, kp="rk")
 
     legacy = load("grades", school_id)
@@ -836,7 +854,8 @@ def knec_results(edited, sub_tasks, labels, grade=None):
 
 def _tab_knec(school_id, level, students, subjects, tasks):
     default = 0 if (level or "").lower().startswith("prim") else 1
-    lv = st.radio("Level", ["Primary", "JSS"], index=default, horizontal=True, key="knec_level",
+    kopts = [level] if level in ("Primary", "JSS") else ["Primary", "JSS"]
+    lv = st.radio("Level", kopts, index=0 if len(kopts) == 1 else default, horizontal=True, key="knec_level",
                   format_func=lambda x: f"{x} ({len(KNEC_SUBJECTS[x])} subjects)")
     knec = [t for t in tasks if t["task_type"] == "KNEC Project"]
     t1, t2, t3, t4, t5, t6 = st.tabs(["🧩 Design tasks", "✏️ Enter marks", "👥 Groups", "📁 Portfolios",
@@ -844,7 +863,9 @@ def _tab_knec(school_id, level, students, subjects, tasks):
     with t1:
         _knec_design(school_id, lv, subjects, knec)
     with t2:
-        _knec_marks(school_id, students, subjects, knec)
+        _marksheet(school_id, students, subjects, tasks, "KNEC Project", "kn", level=level)
+        with st.expander("Classic view: one grid per subject (task columns)"):
+            _knec_marks(school_id, students, subjects, knec)
     with t3:
         _tab_groups(school_id, students, knec, subjects)
     with t4:
@@ -1073,6 +1094,287 @@ def _knec_marks(school_id, students, subjects, knec):
     st.caption("Percent uses only the tasks that have been marked. Levels: " + level_legend())
 
 
+# ------------------------- Subject mark sheet (teachers) ---------------------
+# One sheet per subject: the first row is "OUT OF" (the maximum marks for each task),
+# the learners follow underneath in class order and the teacher types each mark in line.
+# The same sheet can be downloaded as Excel, filled offline by the subject teacher and
+# uploaded back, so every teacher only ever works on their own subject.
+MS_MAX_ROW = "▶ OUT OF (max marks)"
+
+
+def _ms_norm(s) -> str:
+    return re.sub(r"\s+", " ", str(s or "")).strip().lower()
+
+
+def _ms_template(title: str, cols: list, maxes: dict, roster: list) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Mark sheet"
+    ws["A1"] = title
+    ws["A1"].font = Font(bold=True, size=13)
+    ws["A2"] = "Type the OUT OF for each task in the shaded row, then each learner's mark underneath. Leave blank if not marked."
+    ws.append([])
+    ws.append(["Student", "Stream"] + cols)                       # row 4 = header
+    ws.append([MS_MAX_ROW, ""] + [maxes.get(c) for c in cols])    # row 5 = out of
+    for s in roster:
+        ws.append([s["name"], normalize_stream(s.get("stream")) or ""] + [None] * len(cols))
+    head, top = PatternFill("solid", fgColor="1E3A5F"), PatternFill("solid", fgColor="FFF3C4")
+    for c in ws[4]:
+        c.font, c.fill, c.alignment = Font(bold=True, color="FFFFFF"), head, Alignment(horizontal="center")
+    for c in ws[5]:
+        c.font, c.fill, c.alignment = Font(bold=True), top, Alignment(horizontal="center")
+    ws.column_dimensions["A"].width = 32
+    ws.freeze_panes = "C6"
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _ms_read_upload(f, cols: list, roster: list):
+    """Excel/CSV -> frame shaped like the sheet (max row first). Returns (frame, problems)."""
+    raw = (pd.read_csv(f, header=None, dtype=object) if f.name.lower().endswith(".csv")
+           else pd.read_excel(f, header=None, dtype=object))
+    hdr = next((i for i in range(min(len(raw), 15)) if _ms_norm(raw.iat[i, 0]) == "student"), None)
+    if hdr is None:
+        return None, ["Could not find the 'Student' header row. Use the template downloaded from this page."]
+    names = {_ms_norm(v): j for j, v in enumerate(raw.iloc[hdr]) if pd.notna(v)}
+    use = [c for c in cols if _ms_norm(c) in names]
+    if not use:
+        return None, [f"None of the task columns ({', '.join(cols[:3])}...) were found in the file."]
+    body = raw.iloc[hdr + 1:].reset_index(drop=True)
+    if body.empty or "out of" not in _ms_norm(body.iat[0, 0]):
+        return None, ["The row under the header must be the 'OUT OF' row."]
+    num = lambda v: pd.to_numeric(v, errors="coerce")
+    rows, problems = [{"student_id": "__max__", "Student": MS_MAX_ROW, "Stream": "",
+                       **{c: num(body.iat[0, names[_ms_norm(c)]]) if c in use else None for c in cols}}], []
+    by_key = {(_ms_norm(s["name"]), _ms_norm(normalize_stream(s.get("stream")))): s for s in roster}
+    by_name = {}
+    for s in roster:
+        by_name.setdefault(_ms_norm(s["name"]), []).append(s)
+    seen = set()
+    for i in range(1, len(body)):
+        nm = body.iat[i, 0]
+        if pd.isna(nm) or not str(nm).strip():
+            continue
+        stream = body.iat[i, names["stream"]] if "stream" in names else ""
+        s = by_key.get((_ms_norm(nm), _ms_norm(stream if pd.notna(stream) else "")))
+        if s is None and len(by_name.get(_ms_norm(nm), [])) == 1:
+            s = by_name[_ms_norm(nm)][0]
+        if s is None:
+            problems.append(f"'{nm}' is not in this class - skipped")
+            continue
+        if s["id"] in seen:
+            problems.append(f"'{nm}' appears twice - second entry skipped")
+            continue
+        seen.add(s["id"])
+        rows.append({"student_id": s["id"], "Student": s["name"], "Stream": normalize_stream(s.get("stream")),
+                     **{c: num(body.iat[i, names[_ms_norm(c)]]) if c in use else None for c in cols}})
+    return pd.DataFrame(rows), problems
+
+
+def _ms_save(school_id, ctx, frame, old, tmap, remove_ok):
+    """Validate the whole sheet, create/update the tasks from the OUT OF row, then save marks."""
+    cols, prefix = ctx["cols"], ctx["prefix"]
+    mx, body = frame.iloc[0], frame.iloc[1:]
+    errs, maxes = [], {}
+    for c in cols:
+        v = pd.to_numeric(mx[c], errors="coerce")
+        if pd.notna(v) and float(v) <= 0:
+            errs.append(f"{c}: OUT OF must be above 0")
+        elif pd.notna(v):
+            maxes[c] = float(v)
+    for c in cols:
+        col = pd.to_numeric(body[c], errors="coerce")
+        if c not in maxes:
+            if col.notna().any():
+                errs.append(f"{c}: type its OUT OF in the top row before entering marks")
+            continue
+        for nm, v in zip(body["Student"], col):
+            if pd.notna(v) and not 0 <= float(v) <= maxes[c]:
+                errs.append(f"{nm} - {c} must be between 0 and {maxes[c]:g}")
+        cur = tmap.get(c)
+        if cur is not None and float(cur["max_marks"]) != maxes[c]:
+            hi = [k[1] for k, m in old.items() if k[0] == cur["id"] and m > maxes[c]]
+            if hi:
+                errs.append(f"{c}: {len(hi)} saved mark(s) are above the new OUT OF {maxes[c]:g}")
+    drop = [tmap[c] for c in cols if c in tmap and c not in maxes]
+    if drop and not remove_ok:
+        errs.append("Tick the box to confirm removing the task(s) whose OUT OF you cleared: "
+                    + ", ".join(t["title"] for t in drop))
+    if errs:
+        st.error("Not saved - please fix:\n\n" + "\n".join(f"- {e}" for e in errs[:12]))
+        return False
+    good, tid_of = True, {c: tmap[c]["id"] for c in tmap}
+    new = [{"school_id": school_id, "subject_id": ctx["sub"], "title": c, "task_type": ctx["ttype"],
+            "term": ctx["term"], "year": ctx["year"], "grade": ctx["grade"], "max_marks": v, "weight": v}
+           for c, v in maxes.items() if c not in tmap]
+    if new:
+        res = safe(lambda: sb.table("assessment_tasks").insert(new).execute(), "Could not create the tasks")
+        if res is None:
+            return False
+        tid_of.update({r["title"]: r["id"] for r in res.data})
+    for c, v in maxes.items():
+        if c in tmap and float(tmap[c]["max_marks"]) != v:
+            good &= safe(lambda: sb.table("assessment_tasks").update({"max_marks": v, "weight": v})
+                         .eq("id", tmap[c]["id"]).execute(), f"Could not update {c}") is not None
+    if drop:
+        good &= safe(lambda: sb.table("assessment_tasks").delete().in_("id", [t["id"] for t in drop]).execute(),
+                     "Could not remove tasks") is not None
+    ups, dels = [], {}
+    for _, r in body.iterrows():
+        for c in maxes:
+            v, k = pd.to_numeric(r[c], errors="coerce"), (tid_of[c], r["student_id"])
+            if pd.notna(v):
+                if old.get(k) != float(v):
+                    ups.append({"school_id": school_id, "task_id": tid_of[c], "student_id": r["student_id"],
+                                "marks": float(v), "remarks": ""})
+            elif k in old:
+                dels.setdefault(tid_of[c], []).append(r["student_id"])
+    if ups:
+        good &= safe(lambda: sb.table("task_scores").upsert(ups, on_conflict="task_id,student_id").execute(),
+                     "Could not save marks") is not None
+    for tid, sids in dels.items():
+        good &= safe(lambda: sb.table("task_scores").delete().eq("task_id", tid).in_("student_id", sids)
+                     .execute(), "Could not clear marks") is not None
+    refresh()
+    if good:
+        st.session_state[ctx["msg"]] = (f"Saved: {len(new)} task(s) created, {len(ups)} mark(s) saved, "
+                                        f"{sum(len(v) for v in dels.values())} cleared, {len(drop)} task(s) removed.")
+    return good
+
+
+def _marksheet(school_id, students, subjects, tasks, kind, kp, rules=None, level=""):
+    """kind = 'KNEC Project' or 'Grading' (class tasks, tests, exams, assignments)."""
+    knec = kind == "KNEC Project"
+    sub_name = {s["id"]: s["name"] for s in subjects}
+    if not sub_name:
+        st.info("Add subjects first.")
+        return
+    msg = st.session_state.pop(f"{kp}_ms_msg", None)
+    if msg:
+        st.success(msg)
+    levels = ["Primary", "JSS"] if knec else list(SCHOOL_LEVELS)
+    if level in levels:        # a school only has its own level
+        levels = [level]
+    have = {normalize_grade(s.get("grade")) for s in students}
+    if not have & {g for v in SCHOOL_LEVELS.values() for g in v}:
+        st.info("Upload your students first so they can be classed into grades.")
+        return
+    lvl = st.radio("Class level", levels, horizontal=True, key=f"{kp}_ms_lvl",
+                   index=levels.index(level) if level in levels else 0,
+                   format_func=lambda x: f"{x} · {SCHOOL_LEVEL_TXT[x]}")
+    grades = [g for g in SCHOOL_LEVELS[lvl] if any(_rule_ok(rules, sid, g) for sid in sub_name)]
+    if not grades:
+        st.info("You have no classes assigned at this level.")
+        return
+    cnt = {g: sum(1 for s in students if normalize_grade(s.get("grade")) == g) for g in grades}
+    c = st.columns(6 if not knec else 5)
+    term = c[0].selectbox("Term", TERMS, key=f"{kp}_ms_term")
+    year = int(c[1].number_input("Year", 2020, 2100, date.today().year, key=f"{kp}_ms_year"))
+    grade = c[2].selectbox("Grade", grades, key=f"{kp}_ms_grade", format_func=lambda g: f"{grade_label(g)} ({cnt[g]})")
+    subs_ok = [sid for sid in sub_name if _rule_ok(rules, sid, grade)]
+    sub = c[3].selectbox("Subject", subs_ok, key=f"{kp}_ms_sub", format_func=lambda i: sub_name[i])
+    if knec:
+        ttype, prefix = "KNEC Project", "Task"
+        c_stream = c[4]
+    else:
+        ttype = c[4].selectbox("Assessment", TASK_TYPES, key=f"{kp}_ms_type")
+        prefix, c_stream = ttype, c[5]
+    roster_all = [s for s in students if normalize_grade(s.get("grade")) == grade]
+    streams = sorted({normalize_stream(s.get("stream")) for s in roster_all if normalize_stream(s.get("stream"))})
+    streams = [x for x in streams if _rule_ok(rules, sub, grade, x)]
+    full = _rule_full(rules, sub, grade)
+    stream = c_stream.selectbox("Stream", (["All streams"] if full else []) + streams, key=f"{kp}_ms_stream")
+    roster = [s for s in roster_all if (stream == "All streams" or normalize_stream(s.get("stream")) == stream)
+              and _rule_ok(rules, sub, grade, normalize_stream(s.get("stream")))]
+    roster.sort(key=lambda s: (normalize_stream(s.get("stream")), s["name"]))
+    if not roster:
+        st.info("No students in this class yet.")
+        return
+
+    pool = [t for t in tasks if t["task_type"] == ttype and t["subject_id"] == sub and t["term"] == term
+            and t["year"] == year and (t.get("grade") or "") == grade]
+    tmap = {t["title"]: t for t in pool}
+    have_n = max([int(m.group(1)) for t in pool if (m := re.fullmatch(rf"{re.escape(prefix)} (\d+)", t["title"]))],
+                 default=0)
+    n = int(st.number_input("Number of tasks / columns", 1, 20, max(have_n, 3),
+                            key=f"{kp}_ms_n_{ttype}_{sub}_{grade}_{term}_{year}"))
+    cols = [f"{prefix} {i}" for i in range(1, n + 1)]
+    ctx = {"cols": cols, "prefix": prefix, "ttype": ttype, "sub": sub, "grade": grade, "term": term,
+           "year": year, "msg": f"{kp}_ms_msg"}
+    rows = safe(lambda: sb.table("task_scores").select("task_id,student_id,marks")
+                .in_("task_id", [t["id"] for t in pool]).execute().data, "Could not load marks") if pool else []
+    old = {(r["task_id"], r["student_id"]): float(r["marks"]) for r in (rows or [])}
+
+    data = {"student_id": ["__max__"] + [s["id"] for s in roster],
+            "Student": [MS_MAX_ROW] + [s["name"] for s in roster],
+            "Stream": [""] + [normalize_stream(s.get("stream")) for s in roster]}
+    for cn in cols:
+        t = tmap.get(cn)
+        data[cn] = pd.to_numeric(pd.Series(
+            [float(t["max_marks"]) if t else None]
+            + [old.get((t["id"], s["id"])) if t else None for s in roster]), errors="coerce")
+    cfg = {"student_id": None}
+    for cn in cols:
+        cfg[cn] = st.column_config.NumberColumn(cn, min_value=0.0, step=0.5, format="%g")
+
+    st.markdown(f"**{sub_name[sub]}** · {grade} · {term} {year} · {len(roster)} learners")
+    st.caption("Top row = **OUT OF** for each task. Learners follow below - type each mark in line. "
+               "Marks above the OUT OF are rejected on save.")
+    edited = st.data_editor(
+        pd.DataFrame(data), key=f"{kp}_ms_{ttype}_{sub}_{grade}_{term}_{year}_{stream}_{n}", hide_index=True,
+        use_container_width=True, disabled=["student_id", "Student", "Stream"], column_config=cfg,
+        height=min(640, 80 + 35 * (len(roster) + 1)))
+
+    # live results (percent uses only the tasks that have an OUT OF)
+    mx = pd.to_numeric(edited.iloc[0][cols], errors="coerce")
+    live = [cn for cn in cols if pd.notna(mx[cn]) and mx[cn] > 0]
+    if live:
+        body = edited.iloc[1:].reset_index(drop=True)
+        res, pct = knec_results(body, [{"id": cn, "max_marks": float(mx[cn])} for cn in live],
+                                {cn: cn for cn in live}, grade)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Total OUT OF", f"{mx[live].sum():g}")
+        m2.metric("Marked", f"{int(pct.notna().sum())}/{len(body)}")
+        m3.metric("Class mean", f"{pct.mean():.1f}%" if pct.notna().any() else "-")
+        m4.metric("Highest", f"{pct.max():g}%" if pct.notna().any() else "-")
+    removals = [cn for cn in cols if cn in tmap and not (pd.notna(mx[cn]) and mx[cn] > 0)]
+    remove_ok = True
+    if removals:
+        remove_ok = st.checkbox(f"Remove {', '.join(removals)} (deletes any marks entered for them)",
+                                key=f"{kp}_ms_rm_{sub}_{grade}_{term}_{year}")
+    if st.button("💾 Save mark sheet", type="primary", key=f"{kp}_ms_save_{sub}_{grade}_{term}_{year}_{stream}"):
+        if _ms_save(school_id, ctx, edited.reset_index(drop=True), old, tmap, remove_ok):
+            st.rerun()
+    if live:
+        st.markdown("##### Results preview")
+        st.dataframe(res, use_container_width=True, hide_index=True)
+        st.caption("Levels: " + level_legend())
+
+    with st.expander("📥 Teacher sheet - download, fill offline, upload"):
+        st.caption("Give each teacher the sheet for their own subject. They fill it in Excel and send it back; "
+                   "upload it here and the OUT OF row and every mark are checked and saved in one go.")
+        title = f"{sub_name[sub]} · {class_label(grade_label(grade), '' if stream == 'All streams' else stream)} · {term} {year}"
+        maxes = {cn: float(mx[cn]) for cn in cols if pd.notna(mx[cn]) and mx[cn] > 0}
+        st.download_button("⬇️ Download Excel sheet", _ms_template(title, cols, maxes, roster),
+                           file_name=f"{_slug(sub_name[sub])}-{_slug(grade)}-{_slug(term)}-{year}.xlsx",
+                           key=f"{kp}_ms_dl_{sub}_{grade}_{term}_{year}_{stream}",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        up = st.file_uploader("Upload the filled sheet (.xlsx or .csv)", type=["xlsx", "csv"],
+                              key=f"{kp}_ms_up_{sub}_{grade}_{term}_{year}_{stream}")
+        if up is not None:
+            frame, problems = safe(lambda: _ms_read_upload(up, cols, roster), "Could not read the file") or (None, [])
+            for p in problems:
+                st.warning(p)
+            if frame is not None:
+                st.write(f"Read **{len(frame) - 1}** learner(s) from the file.")
+                if st.button("✅ Import and save", key=f"{kp}_ms_imp_{sub}_{grade}_{term}_{year}_{stream}"):
+                    if _ms_save(school_id, ctx, frame, old, tmap, True):
+                        st.rerun()
+
+
 # ---------------------------------------------------------------------------
 # Online classes & revision materials (tables/bucket: schema_online.sql)
 # ---------------------------------------------------------------------------
@@ -1177,7 +1479,7 @@ def _online_classes(school_id, school_name, username, students, subjects, class_
 
     # ---- schedule ----
     with st.expander("➕ Schedule a class", expanded=not classes):
-        grade = st.selectbox("Class grade (leave blank for the whole school)", [""] + STANDARD_GRADES, key="oc_grade")
+        grade = st.selectbox("Class grade (leave blank for the whole school)", [""] + school_grades(), key="oc_grade", format_func=lambda g: grade_label(g) if g else "")
         with st.form("new_online_class", clear_on_submit=True):
             c1, c2 = st.columns(2)
             title = c1.text_input("Lesson title", placeholder="e.g. Fractions revision")
@@ -1318,7 +1620,7 @@ def _materials(school_id, username, subjects, class_streams, students):
         st.success(msg)
 
     with st.expander("⬆️ Upload revision material", expanded=True):
-        grade = st.selectbox("Grade (leave blank for all)", [""] + STANDARD_GRADES, key="mt_grade")
+        grade = st.selectbox("Grade (leave blank for all)", [""] + school_grades(), key="mt_grade", format_func=lambda g: grade_label(g) if g else "")
         with st.form("upload_material", clear_on_submit=True):
             c1, c2, c3 = st.columns(3)
             title = c1.text_input("Title", placeholder="e.g. Fractions revision notes")
@@ -1651,14 +1953,23 @@ def class_chips(counts: dict) -> str:
 STANDARD_GRADES = (["PP1", "PP2"] + [f"Grade {n}" for n in range(1, 13)]
                    + [f"Form {n}" for n in range(1, 5)])
 NO_COL = "— none —"
+
+
+def school_grades() -> list:
+    """Grades this school can have: one level only (Primary 1-6, JSS 7-9, Senior 10, 11, Form Four)."""
+    lv = st.session_state.get("school_level")
+    return list(SCHOOL_LEVELS.get(lv) or [g for v in SCHOOL_LEVELS.values() for g in v])
+
+
 ALIASES = {
     "name": ["name", "student", "student name", "full name", "fullname", "pupil", "pupil name",
              "learner", "learner name"],
     "grade": ["grade", "class", "form", "level", "std", "standard", "year"],
     "stream": ["stream", "streams", "section", "class stream"],
-    "email": ["email", "e-mail", "email address"],
+    "admission": ["admission no", "admission number", "admission", "adm no", "adm", "adm no.", "admno", "reg no"],
+    "parent": ["parent", "parent name", "guardian", "guardian name", "parent/guardian", "parent or guardian"],
     "phone": ["phone", "phone number", "mobile", "tel", "telephone", "contact",
-              "parent phone", "guardian phone", "parent contact"],
+              "parent phone", "guardian phone", "parent contact", "parent phone number"],
 }
 
 
@@ -1673,6 +1984,7 @@ def normalize_grade(raw) -> str:
     m = re.search(r"\bpp\s*([12])\b", t)
     if m:
         return f"PP{m.group(1)}"
+    t = re.sub(r"\bform\s+(one|two|three|four)\b", lambda mm: f"form {_WORDS[mm.group(1)]}", t)
     n = re.search(r"(\d{1,2})", t)
     if n:
         num = int(n.group(1))
@@ -1798,14 +2110,16 @@ def render_student_import(school_id: str, students: list):
                 "Phone numbers are converted to `+254…` format and duplicates are caught before saving.")
     template = pd.DataFrame({"Name": ["Jane Wanjiru", "John Otieno", "Mary Achieng"],
                              "Class": ["Grade 7", "7B", "Grade 8 East"], "Stream": ["A", "", ""],
-                             "Phone": ["0712345678", "0723456789", "0734567890"], "Email": ["", "", ""]})
+                             "Admission No": ["1001", "1002", "1003"],
+                             "Parent Name": ["Grace Wanjiru", "Peter Otieno", "Lucy Achieng"],
+                             "Parent Phone": ["0712345678", "0723456789", "0734567890"]})
     st.download_button("⬇️ Download template (CSV)", template.to_csv(index=False).encode(),
                        "students_template.csv", "text/csv")
 
     up_key = f"stu_upload_{st.session_state.get('upl_n', 0)}"
     f = st.file_uploader("Student list (CSV or Excel)", type=["csv", "xlsx"], key=up_key)
     if not f:
-        st.caption("The first row must be the column headings, e.g. Name, Class, Stream, Phone, Email.")
+        st.caption("The first row must be the column headings, e.g. Name, Class, Stream, Admission No, Parent Name, Parent Phone.")
         return
     raw = safe(lambda: read_upload(f, f"sheet_{up_key}"), "Could not read the file")
     if raw is None:
@@ -1817,7 +2131,7 @@ def render_student_import(school_id: str, students: list):
     cols = list(raw.columns)
     det = detect_columns(cols)
     st.markdown("##### 1 · Match columns")
-    mc = st.columns(5)
+    mc = st.columns(6)
 
     def pick(i, label, key):
         idx = cols.index(det[key]) + 1 if det.get(key) in cols else 0
@@ -1826,13 +2140,14 @@ def render_student_import(school_id: str, students: list):
     name_col = pick(0, "Student name", "name")
     grade_col = pick(1, "Grade / Class", "grade")
     stream_col = pick(2, "Stream (optional)", "stream")
-    phone_col = pick(3, "Phone", "phone")
-    email_col = pick(4, "Email", "email")
+    adm_col = pick(3, "Admission no", "admission")
+    parent_col = pick(4, "Parent name", "parent")
+    phone_col = pick(5, "Parent phone", "phone")
     if name_col == NO_COL:
         st.error("Choose which column holds the student names.")
         return
     default_grade = st.selectbox(
-        "Grade for rows that have no grade in the file", ["(leave blank)"] + STANDARD_GRADES,
+        "Grade for rows that have no grade in the file", ["(leave blank)"] + school_grades(),
         key=f"defg_{up_key}")
 
     def col(c):
@@ -1850,14 +2165,22 @@ def render_student_import(school_id: str, students: list):
         "Name": col(name_col).map(tidy_name),
         "Grade": grades,
         "Stream": streams,
-        "Phone": col(phone_col).map(normalize_phone),
-        "Email": col(email_col).astype(str).str.strip(),
+        "Admission No": col(adm_col).astype(str).str.strip().str.replace(r"\.0$", "", regex=True).replace("nan", ""),
+        "Parent Name": col(parent_col).map(lambda v: tidy_name(v) if pd.notna(v) and str(v).strip() else ""),
+        "Parent Phone": col(phone_col).map(normalize_phone),
     })
+    allowed_g = set(school_grades())
+    off_level = (prev["Grade"] != "") & ~prev["Grade"].isin(allowed_g)
+    if off_level.any():
+        prev.loc[off_level, "Import"] = False
+        st.warning(f"{int(off_level.sum())} row(s) are for classes this school does not have "
+                   f"({', '.join(sorted(set(prev.loc[off_level, 'Grade'])))}) and were unticked. "
+                   f"This school's classes: {', '.join(grade_label(g) for g in school_grades())}.")
 
     st.markdown("##### 2 · Review and fix")
-    extra = sorted({g for g in prev["Grade"] if g and g not in STANDARD_GRADES})
-    opts = [""] + STANDARD_GRADES + extra
-    sig = f"{f.name}_{f.size}_{name_col}_{grade_col}_{stream_col}_{phone_col}_{email_col}_{default_grade}"
+    extra = sorted({g for g in prev["Grade"] if g and g not in allowed_g})
+    opts = [""] + school_grades() + extra
+    sig = f"{f.name}_{f.size}_{name_col}_{grade_col}_{stream_col}_{adm_col}_{parent_col}_{phone_col}_{default_grade}"
     edited = st.data_editor(
         prev, key=f"stu_prev_{sig}", hide_index=True, use_container_width=True,
         height=min(420, 38 * (len(prev) + 1) + 3),
@@ -1877,8 +2200,9 @@ def render_student_import(school_id: str, students: list):
     chosen["_key"] = list(zip(chosen["Name"].str.lower(), chosen["Grade"], chosen["Stream"]))
     existing = {(s["name"].strip().lower(), normalize_grade(s.get("grade")), normalize_stream(s.get("stream")))
                 for s in students if s.get("name")}
-    dup_file = chosen.duplicated("_key")
-    in_system = chosen["_key"].isin(existing)
+    adm_have = {str(s.get("admission_no") or "").strip() for s in students} - {""}
+    dup_file = chosen.duplicated("_key") | (chosen["Admission No"].ne("") & chosen.duplicated("Admission No"))
+    in_system = chosen["_key"].isin(existing) | chosen["Admission No"].isin(adm_have)
     skip_existing = st.checkbox("Skip students already in the system (same name, grade and stream)", True)
     keep = ~dup_file
     if skip_existing:
@@ -1895,9 +2219,10 @@ def render_student_import(school_id: str, students: list):
         st.markdown(class_chips(_sorted_counts(zip(ready["Grade"], ready["Stream"]))), unsafe_allow_html=True)
 
     if st.button(f"✅ Import {len(ready)} students", type="primary", disabled=len(ready) == 0):
-        records = [{"id": uuid.uuid4().hex[:10], "school_id": school_id, "name": r.Name,
-                    "grade": r.Grade, "stream": r.Stream, "email": r.Email, "phone": r.Phone}
-                   for r in ready.itertuples()]
+        records = [{"id": uuid.uuid4().hex[:10], "school_id": school_id, "name": r["Name"],
+                    "grade": r["Grade"], "stream": r["Stream"], "admission_no": r["Admission No"],
+                    "parent_name": r["Parent Name"], "phone": r["Parent Phone"]}
+                   for r in ready.to_dict("records")]
         prog, done = st.progress(0.0), 0
         for i in range(0, len(records), 200):
             chunk = records[i:i + 200]
@@ -1929,7 +2254,7 @@ def _students_list(school_id: str, students: list, class_streams: list):
         st.info("No students yet. Use **Bulk upload** to add a whole class list, or add one below.")
     else:
         df = pd.DataFrame(students)
-        for c in ("grade", "stream", "phone", "email"):
+        for c in ("grade", "stream", "phone", "admission_no", "parent_name"):
             if c not in df:
                 df[c] = ""
             df[c] = df[c].fillna("")
@@ -1940,7 +2265,7 @@ def _students_list(school_id: str, students: list, class_streams: list):
         stream_opts = (sorted({s for s in df[df["grade"] == pick_g]["stream"] if s})
                        if pick_g != "All grades" else sorted({s for s in df["stream"] if s}))
         pick_s = f2.selectbox("Stream", ["All streams"] + stream_opts, key="stu_filter_s")
-        q = f3.text_input("Search by name or phone", key="stu_search")
+        q = f3.text_input("Search by name, admission no or phone", key="stu_search")
         if pick_g != "All grades":
             df = df[df["grade"] == pick_g]
         if pick_s != "All streams":
@@ -1948,24 +2273,29 @@ def _students_list(school_id: str, students: list, class_streams: list):
         if q.strip():
             ql = q.strip().lower()
             df = df[df["name"].str.lower().str.contains(ql, na=False)
-                    | df["phone"].str.contains(ql, na=False)]
+                    | df["phone"].str.contains(ql, na=False)
+                    | df["admission_no"].astype(str).str.lower().str.contains(ql, na=False)]
         df = df.sort_values(["_o", "grade", "stream", "name"])
         st.caption(f"Showing {len(df)} of {len(students)} students")
-        st.dataframe(df[["name", "grade", "stream", "phone", "email"]].rename(columns=str.title),
-                     use_container_width=True, hide_index=True)
+        shown = df[["name", "admission_no", "grade", "stream", "parent_name", "phone"]].copy()
+        shown["grade"] = shown["grade"].map(lambda g: grade_label(normalize_grade(g)) if g else "")
+        shown.columns = ["Name", "Admission No", "Class", "Stream", "Parent name", "Parent phone"]
+        st.dataframe(shown, use_container_width=True, hide_index=True)
 
     with st.expander("➕ Add one student"):
-        grade = st.selectbox("Grade", [""] + STANDARD_GRADES, key="add1_grade")
+        grade = st.selectbox("Class (grade)", [""] + school_grades(), key="add1_grade", format_func=lambda g: grade_label(g) if g else "")
         with st.form("add_student", clear_on_submit=True):
             c1, c2 = st.columns(2)
-            name = c1.text_input("Name")
+            name = c1.text_input("Student name")
             stream = c2.selectbox("Stream", [""] + streams_for(grade, class_streams, students))
-            phone = c1.text_input("Phone")
-            email = c2.text_input("Email")
+            adm = c1.text_input("Admission no")
+            pname = c2.text_input("Parent name")
+            phone = c1.text_input("Parent phone")
             if st.form_submit_button("Add student") and name.strip():
                 res = safe(lambda: sb.table("students").insert({
                     "id": uuid.uuid4().hex[:10], "school_id": school_id, "name": tidy_name(name),
-                    "grade": grade, "stream": stream, "email": email.strip(),
+                    "grade": grade, "stream": stream, "admission_no": adm.strip(),
+                    "parent_name": tidy_name(pname) if pname.strip() else "",
                     "phone": normalize_phone(phone),
                 }).execute(), "Could not add student")
                 if res is not None:
@@ -2005,7 +2335,7 @@ def _students_classes(school_id: str, students: list, class_streams: list):
     st.markdown("##### Add streams to a class")
     with st.form("new_class", clear_on_submit=True):
         c1, c2 = st.columns([1, 2])
-        g = c1.selectbox("Grade", STANDARD_GRADES, index=STANDARD_GRADES.index("Grade 7"))
+        g = c1.selectbox("Grade", school_grades(), format_func=grade_label)
         txt = c2.text_input("Streams (comma separated)", placeholder="East, West, North   or   A, B, C")
         if st.form_submit_button("Create streams") and txt.strip():
             rows = [{"school_id": school_id, "grade": g, "stream": normalize_stream(x)}
@@ -2057,7 +2387,7 @@ def _students_classes(school_id: str, students: list, class_streams: list):
     ids = list(name_of) if everyone else st.multiselect("Students", list(name_of),
                                                          format_func=lambda i: name_of[i], key="mv_ids")
     t1, t2 = st.columns(2)
-    tg = t1.selectbox("Move to grade", STANDARD_GRADES, key="mv_g")
+    tg = t1.selectbox("Move to grade", school_grades(), key="mv_g", format_func=grade_label)
     ts = t2.selectbox("Stream", [""] + streams_for(tg, class_streams, students), key="mv_s")
     if st.button(f"Move {len(ids)} student(s) to {class_label(tg, ts)}", disabled=not ids):
         if safe(lambda: sb.table("students").update({"grade": tg, "stream": ts}).in_("id", ids).execute(),
@@ -2266,8 +2596,744 @@ section[data-testid="stSidebar"] .stButton > button { background: rgba(255,255,2
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(34,197,94,.6); } 70% { box-shadow: 0 0 0 10px rgba(34,197,94,0); }
                    100% { box-shadow: 0 0 0 0 rgba(34,197,94,0); } }
 div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 14px; }
+/* Brand bar */
+.topbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+          background: #fff; border: 1px solid #e3e8f2; border-radius: 18px; padding: 12px 20px; margin-bottom: 14px;
+          box-shadow: 0 6px 20px rgba(30, 58, 95, .07); }
+.brand { display: flex; align-items: center; gap: 14px; }
+.brand-name { font-size: 1.6rem; font-weight: 800; letter-spacing: -.02em; line-height: 1.1;
+              background: linear-gradient(110deg, #0891b2, #4f46e5 55%, #9333ea); -webkit-background-clip: text;
+              background-clip: text; color: transparent; }
+.brand-tag { color: #64748b; font-size: .85rem; margin-top: 2px; }
+.datepill { background: linear-gradient(120deg, #eef2ff, #f5f3ff); border: 1px solid #dbe4ff; color: #3730a3;
+            border-radius: 999px; padding: 8px 18px; font-weight: 700; font-size: .92rem; }
+.datepill span { margin-left: 10px; color: #6366f1; font-weight: 600; }
+.sidebrand { display: flex; align-items: center; gap: 10px; padding: 4px 0 10px 0; }
+.sidebrand b { font-size: 1.25rem; color: #fff; letter-spacing: -.01em; }
+.loginbrand { text-align: center; padding: 18px 0 6px 0; }
+.loginbrand .brand-name { font-size: 2.6rem; } .loginbrand .brand-tag { font-size: 1rem; margin-top: 6px; }
 </style>
 """, unsafe_allow_html=True)
+
+# ---------------------------------------------------------------------------
+# Brand, class levels, teacher roles & permissions, analysis
+# (database changes: schema_teachers.sql)
+# ---------------------------------------------------------------------------
+APP_NAME = "ElimuPulse"
+APP_TAGLINE = "Learning, measured. Every school, every learner."
+
+# Classes are divided by level. Senior = Grade 10, Grade 11 and Form Four.
+SCHOOL_LEVELS = {"Primary": [f"Grade {n}" for n in range(1, 7)],
+                 "JSS": [f"Grade {n}" for n in range(7, 10)],
+                 "Senior": ["Grade 10", "Grade 11", "Form 4"]}
+SCHOOL_LEVEL_TXT = {"Primary": "Grades 1-6", "JSS": "Grades 7-9", "Senior": "Grade 10, Grade 11, Form Four"}
+_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4}
+
+TEACHER_ROLES = {
+    "Subject Teacher": "Enters marks and sees analysis for the subjects and classes assigned to them.",
+    "Class Teacher": "Sees every subject's results and analysis for their own class (view only).",
+    "Head of Department": "Enters marks and sees analysis for their subjects across all classes.",
+    "Exams Officer": "Enters and corrects marks for every subject and class; sees all analysis.",
+    "Deputy Principal": "Sees all analysis and rankings across the school (view only).",
+}
+
+
+def grade_label(g: str) -> str:
+    return "Form Four" if g == "Form 4" else g
+
+
+def level_of_grade(g: str) -> str:
+    return next((k for k, v in SCHOOL_LEVELS.items() if g in v), "")
+
+
+def logo_svg(size: int = 44, uid: str = "a") -> str:
+    """The ElimuPulse mark: a hexagon holding an open book with a pulse line running across its pages."""
+    return (f'<svg width="{size}" height="{size}" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">'
+            f'<defs><linearGradient id="lg{uid}" x1="0" y1="0" x2="1" y2="1">'
+            '<stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#4f46e5"/>'
+            '<stop offset="1" stop-color="#9333ea"/></linearGradient></defs>'
+            f'<path d="M32 3 L56 17 V47 L32 61 L8 47 V17 Z" fill="url(#lg{uid})"/>'
+            '<path d="M32 46 C26 42 18 42 13 44 V25 C18 23 26 23 32 27 C38 23 46 23 51 25 V44 C46 42 38 42 32 46Z" '
+            'fill="#fff" fill-opacity=".96"/><path d="M32 27 V46" stroke="#a5b4fc" stroke-width="1.4"/>'
+            '<polyline points="16,35 24,35 27,29 31,41 35,25 39,35 48,35" fill="none" stroke="#4f46e5" '
+            'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>'
+            '<path d="M47 9 l1.6 3.6 3.6 1.6 -3.6 1.6 -1.6 3.6 -1.6 -3.6 -3.6 -1.6 3.6 -1.6z" fill="#fde68a"/></svg>')
+
+
+def today_text() -> str:
+    n = datetime.now(EAT)
+    return n.strftime("%A, %d %B %Y").replace(" 0", " ")
+
+
+def topbar(subtitle: str = ""):
+    n = datetime.now(EAT)
+    st.markdown(
+        f'<div class="topbar"><div class="brand">{logo_svg(46, "t")}<div><div class="brand-name">'
+        f'{APP_NAME}</div><div class="brand-tag">{html.escape(subtitle or APP_TAGLINE)}</div></div></div>'
+        f'<div class="datepill">📅 {today_text()}<span>{n.strftime("%H:%M")} EAT</span></div></div>',
+        unsafe_allow_html=True)
+
+
+# ----------------------------- teacher permissions ---------------------------
+def _rule_ok(rules, sub, grade, stream=None) -> bool:
+    """rules = [(subject_id|None, grade|None, stream|None)]; None matches anything.
+    stream=None asks 'is this allowed for at least some stream?'."""
+    if rules is None:
+        return True
+    for rs, rg, rt in rules:
+        if rs not in (None, sub) or rg not in (None, grade):
+            continue
+        if stream is None or rt in (None, stream):
+            return True
+    return False
+
+
+def _rule_full(rules, sub, grade) -> bool:
+    """True when some rule covers every stream of this subject and grade."""
+    return rules is None or any(rs in (None, sub) and rg in (None, grade) and rt is None for rs, rg, rt in rules)
+
+
+def teacher_rules(teacher: dict, assigns: list):
+    """-> (edit_rules, view_rules, all_view). Roles decide what the assignments mean."""
+    roles = {r.strip() for r in (teacher.get("roles") or "Subject Teacher").split(",") if r.strip()}
+    edit, view = [], []
+    if "Exams Officer" in roles:
+        edit.append((None, None, None))
+    for a in assigns:
+        sub, g, t = a.get("subject_id") or None, a.get("grade") or None, a.get("stream") or None
+        if a["kind"] == "subject":
+            if "Head of Department" in roles:
+                edit.append((sub, None, None))
+            if "Subject Teacher" in roles or not roles - {"Class Teacher"}:
+                edit.append((sub, g, t))
+        elif a["kind"] == "class" and "Class Teacher" in roles:
+            view.append((None, g, t))
+    view = edit + view
+    all_view = bool({"Exams Officer", "Deputy Principal"} & roles)
+    if all_view:
+        view = [(None, None, None)]
+    return edit, view, all_view
+
+
+# --------------------------- admin: teachers & roles -------------------------
+def _assign_df(assigns, teachers, subj):
+    tn = {t["id"]: t["name"] for t in teachers}
+    return pd.DataFrame([{"id": a["id"], "Teacher": tn.get(a["teacher_id"], "?"),
+                          "Type": "Class teacher" if a["kind"] == "class" else "Subject",
+                          "Subject": subj.get(a.get("subject_id"), "") if a["kind"] == "subject" else "",
+                          "Class": f"{grade_label(a.get('grade') or '')} {a.get('stream') or ''}".strip() or "All classes"}
+                         for a in assigns])
+
+
+def render_teachers_admin(school_id: str, school: dict):
+    subjects = load("subjects", school_id)
+    students = load("students", school_id)
+    subj = {s["id"]: s["name"] for s in subjects}
+    teachers = safe(lambda: sb.table("teachers").select("*").eq("school_id", school_id).execute().data,
+                    "Could not load teachers") or []
+    assigns = safe(lambda: sb.table("teacher_assignments").select("*").eq("school_id", school_id).execute().data,
+                   "Run schema_teachers.sql in Supabase first - teacher assignments are not set up yet") or []
+    users = safe(lambda: sb.table("users").select("username,teacher_id").eq("school_id", school_id).execute().data,
+                 "Could not load logins") or []
+    login_of = {u["teacher_id"]: u["username"] for u in users if u.get("teacher_id")}
+    msg = st.session_state.pop("tch_msg", None)
+    if msg:
+        st.success(msg)
+    st.markdown("##### Roles")
+    st.caption(" · ".join(f"**{k}** - {v}" for k, v in TEACHER_ROLES.items()))
+    t_add, t_roles, t_assign, t_login = st.tabs(["➕ Add teacher", "🎭 Roles", "🧭 Subjects & classes", "🔑 Logins"])
+
+    with t_add:
+        with st.form("add_teacher", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            name = c1.text_input("Teacher's name")
+            subs_t = c2.multiselect("Subject(s) they teach", list(subj), format_func=lambda i: subj[i])
+            roles = st.multiselect("Designated roles in the school", list(TEACHER_ROLES), default=["Subject Teacher"])
+            c3, c4 = st.columns(2)
+            uname = c3.text_input("Login username (optional)")
+            pwd = c4.text_input("Password (optional)", type="password")
+            if st.form_submit_button("Add teacher", type="primary") and name.strip():
+                tid = str(uuid.uuid4())[:8]
+                ok = safe(lambda: sb.table("teachers").insert({
+                    "id": tid, "school_id": school_id, "name": name.strip(),
+                    "subject": ", ".join(subj[i] for i in subs_t), "roles": ",".join(roles or ["Subject Teacher"])}).execute(),
+                    "Could not add the teacher (has schema_teachers.sql been run?)")
+                if ok is not None and uname.strip() and pwd:
+                    safe(lambda: sb.table("users").insert({
+                        "username": uname.strip(), "password_hash": hash_password(pwd), "role": "Teacher",
+                        "school_id": school_id, "teacher_id": tid}).execute(),
+                        "Teacher saved, but the login could not be created (username may already exist)")
+                if ok is not None:
+                    refresh()
+                    st.session_state["tch_msg"] = f"Added {name.strip()}."
+                    st.rerun()
+
+    if not teachers:
+        for t in (t_roles, t_assign, t_login):
+            with t:
+                st.info("Add a teacher first.")
+        return
+    tmap = {t["id"]: t for t in teachers}
+
+    with t_roles:
+        rows = pd.DataFrame([{"id": t["id"], "Teacher": t["name"], "Subject(s)": t.get("subject") or "",
+                              "Roles": (t.get("roles") or "Subject Teacher").replace(",", ", "),
+                              "Login": login_of.get(t["id"], "-")} for t in teachers])
+        pick = st.selectbox("Teacher", list(tmap), format_func=lambda i: tmap[i]["name"], key="tr_pick")
+        cur = [r for r in (tmap[pick].get("roles") or "Subject Teacher").split(",") if r in TEACHER_ROLES]
+        new = st.multiselect("Roles for this teacher", list(TEACHER_ROLES), default=cur, key=f"tr_roles_{pick}")
+        cur_subs = [i for i in subj if subj[i] in (tmap[pick].get("subject") or "")]
+        new_subs = st.multiselect("Subject(s) they teach", list(subj), default=cur_subs, key=f"tr_subs_{pick}",
+                                  format_func=lambda i: subj[i])
+        if st.button("💾 Save", key="tr_save") and new:
+            if safe(lambda: sb.table("teachers").update({"roles": ",".join(new),
+                                                          "subject": ", ".join(subj[i] for i in new_subs)})
+                    .eq("id", pick).execute(), "Could not save") is not None:
+                st.session_state["tch_msg"] = "Saved."
+                st.rerun()
+        st.dataframe(rows.drop(columns="id"), use_container_width=True, hide_index=True)
+
+    with t_assign:
+        pick = st.selectbox("Teacher", list(tmap), format_func=lambda i: tmap[i]["name"], key="ta_pick")
+        kind = st.radio("Assign as", ["Subject teacher", "Class teacher"], horizontal=True, key="ta_kind")
+        lvl = st.radio("Level", [school["level"]] if school.get("level") in SCHOOL_LEVELS else list(SCHOOL_LEVELS),
+                       horizontal=True, key="ta_lvl", format_func=lambda x: f"{x} · {SCHOOL_LEVEL_TXT[x]}")
+        c1, c2 = st.columns(2)
+        gsel = c1.multiselect("Grades", SCHOOL_LEVELS[lvl], format_func=grade_label, key="ta_grades")
+        sts = sorted({normalize_stream(s.get("stream")) for s in students
+                      if normalize_grade(s.get("grade")) in gsel and normalize_stream(s.get("stream"))})
+        stream = c2.selectbox("Stream", ["All streams"] + sts, key="ta_stream")
+        subs = []
+        if kind == "Subject teacher":
+            subs = st.multiselect("Subjects", list(subj), format_func=lambda i: subj[i], key="ta_subs")
+        n_new = len(gsel) * (len(subs) if kind == "Subject teacher" else 1)
+        if st.button(f"➕ Assign ({n_new})", disabled=not n_new, key="ta_go"):
+            st_val = "" if stream == "All streams" else stream
+            have = {(a["teacher_id"], a["kind"], a.get("subject_id") or "", a.get("grade") or "", a.get("stream") or "")
+                    for a in assigns}
+            rows = []
+            for g in gsel:
+                for sid in (subs if kind == "Subject teacher" else [""]):
+                    k = "subject" if kind == "Subject teacher" else "class"
+                    if (pick, k, sid, g, st_val) not in have:
+                        rows.append({"school_id": school_id, "teacher_id": pick, "kind": k,
+                                     "subject_id": sid or None, "grade": g, "stream": st_val})
+            if rows and safe(lambda: sb.table("teacher_assignments").insert(rows).execute(),
+                             "Could not save the assignments") is not None:
+                st.session_state["tch_msg"] = f"Saved {len(rows)} assignment(s)."
+                st.rerun()
+        adf = _assign_df(assigns, teachers, subj)
+        if not adf.empty:
+            st.markdown("##### Current assignments")
+            shown = adf if st.checkbox("Show all teachers", key="ta_all") else adf[adf["Teacher"] == tmap[pick]["name"]]
+            st.dataframe(shown.drop(columns="id"), use_container_width=True, hide_index=True)
+            gone = st.multiselect("Remove assignments", list(shown["id"]), key="ta_rm", format_func=lambda i: " · ".join(
+                str(x) for x in adf[adf["id"] == i].iloc[0][["Teacher", "Type", "Subject", "Class"]] if x))
+            if gone and st.button("🗑️ Remove selected", key="ta_rm_go"):
+                if safe(lambda: sb.table("teacher_assignments").delete().in_("id", gone).execute(),
+                        "Could not remove") is not None:
+                    st.session_state["tch_msg"] = "Removed."
+                    st.rerun()
+
+    with t_login:
+        pick = st.selectbox("Teacher", list(tmap), format_func=lambda i: tmap[i]["name"], key="tl_pick")
+        have = login_of.get(pick)
+        if have:
+            st.info(f"Login username: **{have}**")
+        with st.form(f"tl_form_{pick}"):
+            u = st.text_input("Username", value=have or "")
+            p = st.text_input("New password" if have else "Password", type="password")
+            if st.form_submit_button("Save login") and u.strip() and p:
+                if have:
+                    r = safe(lambda: sb.table("users").update({"username": u.strip(), "password_hash": hash_password(p)})
+                             .eq("teacher_id", pick).execute(), "Could not update the login")
+                else:
+                    r = safe(lambda: sb.table("users").insert({
+                        "username": u.strip(), "password_hash": hash_password(p), "role": "Teacher",
+                        "school_id": school_id, "teacher_id": pick}).execute(), "Could not create the login")
+                if r is not None:
+                    st.session_state["tch_msg"] = "Login saved."
+                    st.rerun()
+        with st.expander("Remove teacher"):
+            if st.checkbox("I understand this also removes their login and assignments", key="tl_rm_ok") and \
+                    st.button("Remove teacher", key="tl_rm"):
+                safe(lambda: sb.table("teacher_assignments").delete().eq("teacher_id", pick).execute(), "Failed")
+                safe(lambda: sb.table("users").delete().eq("teacher_id", pick).execute(), "Failed")
+                safe(lambda: sb.table("teachers").delete().eq("id", pick).execute(), "Failed")
+                refresh()
+                st.rerun()
+
+
+# ------------------------------ teacher portal -------------------------------
+def render_teacher_portal(user: dict):
+    school_id = user["school_id"]
+    school = (sb.table("schools").select("*").eq("id", school_id).execute().data or [None])[0]
+    tr = sb.table("teachers").select("*").eq("id", user.get("teacher_id") or "").execute().data
+    if not school or not tr:
+        st.error("This login is not linked to a teacher record. Ask your school admin.")
+        st.stop()
+    teacher = tr[0]
+    st.session_state["school_level"] = school.get("level")
+    assigns = safe(lambda: sb.table("teacher_assignments").select("*").eq("teacher_id", teacher["id"]).execute().data,
+                   "Could not load your assignments") or []
+    edit, view, all_view = teacher_rules(teacher, assigns)
+    students, subjects = load("students", school_id), load("subjects", school_id)
+    tasks = load("assessment_tasks", school_id)
+    subj = {s["id"]: s["name"] for s in subjects}
+    roles = [r for r in (teacher.get("roles") or "").split(",") if r]
+    chips = "".join(f'<span class="chip"><b>{html.escape(r)}</b></span> ' for r in roles)
+    st.markdown(f'<span class="badge">🏫 {html.escape(school["name"])}</span> {chips}', unsafe_allow_html=True)
+    tabs = st.tabs(["🏠 My classes", "📋 Mark sheets", "📈 Analysis", "🖨️ Report forms", "💻 Online classes"])
+    with tabs[0]:
+        st.markdown(f"### Welcome, {html.escape(teacher['name'])}")
+        if not assigns and not all_view and not edit:
+            st.info("The school admin has not assigned you any subjects or classes yet.")
+        rows = _assign_df(assigns, [teacher], subj)
+        if not rows.empty:
+            st.dataframe(rows.drop(columns=["id", "Teacher"]), use_container_width=True, hide_index=True)
+        st.caption("What your roles allow: " + " ".join(f"**{r}** - {TEACHER_ROLES.get(r, '')}" for r in roles))
+    with tabs[1]:
+        if not edit:
+            st.info("Your roles do not include entering marks. Ask the admin to make you a Subject Teacher, "
+                    "Head of Department or Exams Officer.")
+        else:
+            kind = st.radio("Assessment", ["Grading", "KNEC Project"], horizontal=True, key="tp_kind",
+                            format_func=lambda x: "Class tasks, tests & exams" if x == "Grading" else "KNEC project")
+            pool = [t for t in tasks if (t["task_type"] == "KNEC Project") == (kind == "KNEC Project")]
+            _marksheet(school_id, students, subjects, pool, kind, "tp", rules=edit, level=school.get("level", ""))
+    with tabs[2]:
+        if not view:
+            st.info("Nothing to analyse yet - you have no assigned subjects or classes.")
+        else:
+            render_analysis(school_id, school.get("level", ""), rules=view, all_view=all_view, kp="ta")
+    with tabs[3]:
+        render_report_forms(school_id, school, rules=view, kp="tr")
+    with tabs[4]:
+        render_online(school_id, school["name"], user["username"])
+
+
+# -------------------------------- analysis -----------------------------------
+def _analysis_frame(students, subjects, tasks, scores, rules):
+    """One row per learner x subject x term/year with a percentage; filtered by what the viewer may see."""
+    if not scores or not tasks:
+        return pd.DataFrame()
+    info = {s["id"]: s for s in students}
+    sub = {s["id"]: s["name"] for s in subjects}
+    tk = pd.DataFrame(tasks)[["id", "subject_id", "task_type", "term", "year", "max_marks"]].rename(columns={"id": "task_id"})
+    m = pd.DataFrame(scores)[["task_id", "student_id", "marks"]].merge(tk, on="task_id")
+    m = m[m["student_id"].isin(info)].copy()
+    m["marks"], m["max_marks"] = m["marks"].astype(float), m["max_marks"].astype(float)
+    g = m.groupby(["student_id", "subject_id", "term", "year", "task_type"]).agg(
+        got=("marks", "sum"), out=("max_marks", "sum")).reset_index()
+    g["pct"] = (g["got"] / g["out"] * 100).round(1)
+    g["Subject"] = g["subject_id"].map(sub)
+    g["Student"] = g["student_id"].map(lambda i: info[i]["name"])
+    g["Grade"] = g["student_id"].map(lambda i: normalize_grade(info[i].get("grade")))
+    g["Stream"] = g["student_id"].map(lambda i: normalize_stream(info[i].get("stream")))
+    if rules is not None:
+        g = g[[_rule_ok(rules, a, b, c) for a, b, c in zip(g["subject_id"], g["Grade"], g["Stream"])]]
+    return g.dropna(subset=["Subject"])
+
+
+def _level_counts(pcts, grade):
+    return pd.Series([level_for(p, grade) for p in pcts]).value_counts()
+
+
+def _meeting(pct, grade) -> bool:
+    return level_for(pct, grade)[:2] in ("EE", "ME")
+
+
+def render_analysis(school_id, school_level="", rules=None, all_view=True, kp="an"):
+    students, subjects = load("students", school_id), load("subjects", school_id)
+    tasks, scores = load("assessment_tasks", school_id), load("task_scores", school_id)
+    teachers = [] if not all_view else (safe(lambda: sb.table("teachers").select("id,name").eq("school_id", school_id)
+                .execute().data, "teachers") or [])
+    assigns = [] if not all_view else (safe(lambda: sb.table("teacher_assignments").select("*").eq("school_id", school_id)
+               .execute().data, "assignments") or [])
+    frame = _analysis_frame(students, subjects, tasks, scores, rules)
+    hero("📈 Performance Analysis", "Subjects, classes, streams, learners and trends - from the marks teachers enter", "grading")
+    if frame.empty:
+        st.info("No marks to analyse yet. Marks appear here as soon as teachers save them.")
+        return
+    c = st.columns([2, 1, 1, 1, 1])
+    lvl_opts = [school_level] if school_level in SCHOOL_LEVELS else list(SCHOOL_LEVELS)
+    lvl = c[0].radio("Class level", lvl_opts, horizontal=True, key=f"{kp}_lvl",
+                     format_func=lambda x: f"{x} · {SCHOOL_LEVEL_TXT[x]}")
+    grades = [g for g in SCHOOL_LEVELS[lvl] if (frame["Grade"] == g).any()]
+    if not grades:
+        st.info(f"No marks recorded for {lvl} classes yet.")
+        return
+    grade = c[1].selectbox("Grade", grades, key=f"{kp}_g", format_func=grade_label)
+    sg = frame[frame["Grade"] == grade]
+    stream = c[2].selectbox("Stream", ["All streams"] + sorted(s for s in sg["Stream"].unique() if s), key=f"{kp}_s")
+    years = sorted(sg["year"].unique(), reverse=True)
+    year = c[3].selectbox("Year", years, key=f"{kp}_y")
+    terms = [t for t in TERMS if ((sg["year"] == year) & (sg["term"] == t)).any()]
+    term = c[4].selectbox("Term", terms, key=f"{kp}_t", index=len(terms) - 1) if terms else None
+    types = sorted(sg["task_type"].unique())
+    pick_types = st.multiselect("Assessments included", types, default=types, key=f"{kp}_ty")
+    base = sg[(sg["year"] == year) & sg["task_type"].isin(pick_types)]
+    if stream != "All streams":
+        base = base[base["Stream"] == stream]
+    cur = base[base["term"] == term]
+    if cur.empty:
+        st.info("No marks for this selection.")
+        return
+    # one % per learner & subject across the chosen assessments
+    ls = cur.groupby(["student_id", "Student", "Stream", "Subject", "subject_id"]).agg(
+        got=("got", "sum"), out=("out", "sum")).reset_index()
+    ls["pct"] = (ls["got"] / ls["out"] * 100).round(1)
+    ls["Level"] = [level_for(p, grade) for p in ls["pct"]]
+    ls["Meets"] = [_meeting(p, grade) for p in ls["pct"]]
+    stu = ls.groupby(["student_id", "Student", "Stream"]).agg(avg=("pct", "mean"), n=("pct", "size")).reset_index()
+    stu["avg"] = stu["avg"].round(1)
+    stu["Level"] = [level_for(p, grade) for p in stu["avg"]]
+    stu["Position"] = stu["avg"].rank(ascending=False, method="min").astype(int)
+
+    k = st.columns(5)
+    k[0].metric("Learners assessed", len(stu))
+    k[1].metric("Mean score", f"{ls['pct'].mean():.1f}%")
+    k[2].metric("Meeting expectation", f"{ls['Meets'].mean() * 100:.0f}% of results")
+    k[3].metric("Top learner", f"{stu['avg'].max():g}%")
+    k[4].metric("Needs support", int((~stu["Level"].str[:2].isin(["EE", "ME"])).sum()))
+
+    t_over, t_sub, t_cls, t_lrn, t_trend, t_tch = st.tabs(
+        ["🧭 Overview", "📚 Subjects", "🏫 Streams", "🎓 Learners", "📉 Trends", "👩‍🏫 Teachers"])
+
+    sm = ls.groupby("Subject").agg(Learners=("pct", "size"), Mean=("pct", "mean"), Median=("pct", "median"),
+                                   Spread=("pct", "std"), Highest=("pct", "max"), Lowest=("pct", "min"),
+                                   Meeting=("Meets", "mean")).reset_index()
+    sm["Meeting"] = (sm["Meeting"] * 100).round(0)
+    for col in ("Mean", "Median", "Spread"):
+        sm[col] = sm[col].round(1)
+    sm["Spread"] = sm["Spread"].fillna(0)
+    sm["Rank"] = sm["Mean"].rank(ascending=False, method="min").astype(int)
+    sm["vs all subjects"] = (sm["Mean"] - ls["pct"].mean()).round(1)
+    sm = sm.sort_values("Rank")
+
+    with t_over:
+        best, worst = sm.iloc[0], sm.iloc[-1]
+        notes = [f"**{best['Subject']}** is the strongest subject ({best['Mean']:g}%), "
+                 f"**{worst['Subject']}** the weakest ({worst['Mean']:g}%)."]
+        wide = sm.sort_values("Spread").iloc[-1]
+        if wide["Spread"] > 0:
+            notes.append(f"Scores in **{wide['Subject']}** vary the most (spread {wide['Spread']:g} points) - "
+                         "a sign that some learners need catch-up while others are ready to be stretched.")
+        low_meet = sm.sort_values("Meeting").iloc[0]
+        notes.append(f"Only **{low_meet['Meeting']:g}%** of learners meet expectation in **{low_meet['Subject']}**.")
+        if stream == "All streams" and stu["Stream"].nunique() > 1:
+            sa = stu.groupby("Stream")["avg"].mean().round(1).sort_values()
+            notes.append(f"**{sa.index[-1]}** leads the streams ({sa.iloc[-1]:g}%), **{sa.index[0]}** is "
+                         f"{sa.iloc[-1] - sa.iloc[0]:.1f} points behind.")
+        risk = stu[~stu["Level"].str[:2].isin(["EE", "ME"])]
+        notes.append(f"**{len(risk)}** learner(s) are below expectation overall and need support.")
+        st.markdown("##### What stands out")
+        for n_ in notes:
+            st.markdown(f"- {n_}")
+        st.markdown("##### Performance levels")
+        lv = ls.groupby(["Subject", "Level"]).size().unstack(fill_value=0)
+        order = [c_ for _, c_, _ in (LEVELS_8 if is_jss(grade) or grade.startswith("Form") else LEVELS) if c_ in lv.columns]
+        st.bar_chart(lv[order])
+
+    with t_sub:
+        st.dataframe(sm[["Rank", "Subject", "Learners", "Mean", "vs all subjects", "Median", "Highest", "Lowest",
+                         "Spread", "Meeting"]], use_container_width=True, hide_index=True, column_config={
+            "Mean": st.column_config.ProgressColumn("Mean %", min_value=0, max_value=100, format="%.1f"),
+            "Meeting": st.column_config.ProgressColumn("Meeting expectation %", min_value=0, max_value=100, format="%.0f"),
+            "vs all subjects": st.column_config.NumberColumn("vs average", format="%+.1f")})
+        st.bar_chart(sm.set_index("Subject")["Mean"])
+        st.caption("Spread = standard deviation of learner scores. 'Meeting' = learners at ME or EE level.")
+
+    with t_cls:
+        if stu["Stream"].nunique() < 2 and stream != "All streams":
+            st.info("Pick 'All streams' to compare streams.")
+        piv = ls.pivot_table(index="Subject", columns="Stream", values="pct", aggfunc="mean").round(1)
+        if piv.shape[1] > 1:
+            piv["Gap"] = (piv.max(axis=1) - piv.min(axis=1)).round(1)
+            st.markdown("##### Mean % by subject and stream")
+            st.dataframe(piv.reset_index(), use_container_width=True, hide_index=True)
+            st.bar_chart(piv.drop(columns="Gap"))
+            st.caption("Gap = highest stream minus lowest stream in that subject.")
+        else:
+            st.info("This class has one stream (or marks exist for one only).")
+        cs = stu.groupby("Stream").agg(Learners=("avg", "size"), Mean=("avg", "mean"), Top=("avg", "max")).round(1).reset_index()
+        st.dataframe(cs, use_container_width=True, hide_index=True)
+
+    with t_lrn:
+        wide_df = ls.pivot_table(index=["student_id", "Student", "Stream"], columns="Subject", values="pct").reset_index()
+        board = wide_df.merge(stu[["student_id", "avg", "Level", "Position", "n"]], on="student_id").drop(columns="student_id")
+        board = board.rename(columns={"avg": "Average %", "n": "Subjects"}).sort_values("Position")
+        board.insert(0, "Pos", board.pop("Position").map(lambda p: f"{MEDALS.get(p, '')} {p}".strip()))
+        st.dataframe(board, use_container_width=True, hide_index=True)
+        buf = io.BytesIO()
+        board.to_excel(buf, index=False, sheet_name="Merit list")
+        st.download_button("⬇️ Download merit list (Excel)", buf.getvalue(), key=f"{kp}_dl",
+                           file_name=f"merit-list-{_slug(grade)}-{_slug(term)}-{year}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        a, b = st.columns(2)
+        a.markdown("##### 🌟 Top 10")
+        a.dataframe(stu.sort_values("avg", ascending=False).head(10)[["Student", "Stream", "avg", "Level"]]
+                    .rename(columns={"avg": "Average %"}), hide_index=True, use_container_width=True)
+        weak = ls[~ls["Meets"]].groupby("Student")["Subject"].apply(lambda s: ", ".join(sorted(s)))
+        sup = stu[~stu["Level"].str[:2].isin(["EE", "ME"])].copy()
+        sup["Struggling in"] = sup["Student"].map(weak).fillna("")
+        b.markdown("##### 🆘 Needs support")
+        b.dataframe(sup.sort_values("avg").head(15)[["Student", "Stream", "avg", "Struggling in"]]
+                    .rename(columns={"avg": "Average %"}), hide_index=True, use_container_width=True)
+
+    with t_trend:
+        tr = base.groupby(["Subject", "term"]).apply(lambda d: d["got"].sum() / d["out"].sum() * 100).unstack("term")
+        tr = tr[[t for t in TERMS if t in tr.columns]].round(1)
+        if tr.shape[1] < 2:
+            st.info("Trends appear once two or more terms have marks.")
+        else:
+            st.markdown("##### Subject mean by term")
+            st.line_chart(tr.T)
+            st.dataframe(tr.reset_index(), use_container_width=True, hide_index=True)
+            t1, t2 = st.columns(2)
+            ta_ = t1.selectbox("From", list(tr.columns), key=f"{kp}_f")
+            tb_ = t2.selectbox("To", list(tr.columns), index=len(tr.columns) - 1, key=f"{kp}_to")
+            avg_t = base.groupby(["student_id", "Student", "term"]).apply(
+                lambda d: d["got"].sum() / d["out"].sum() * 100).unstack("term")
+            if ta_ != tb_ and {ta_, tb_} <= set(avg_t.columns):
+                mv = avg_t[[ta_, tb_]].dropna()
+                mv["Change"] = (mv[tb_] - mv[ta_]).round(1)
+                mv = mv.reset_index().drop(columns="student_id").round(1)
+                x, y = st.columns(2)
+                x.markdown("##### 📈 Most improved")
+                x.dataframe(mv.sort_values("Change", ascending=False).head(8), hide_index=True, use_container_width=True)
+                y.markdown("##### 📉 Biggest drop")
+                y.dataframe(mv.sort_values("Change").head(8), hide_index=True, use_container_width=True)
+
+    with t_tch:
+        if not all_view:
+            st.info("Teacher comparison is visible to the admin, deputy principal and exams officer.")
+        elif not assigns:
+            st.info("Assign teachers to subjects and classes (Teachers tab) to see how each subject is doing.")
+        else:
+            tn = {t["id"]: t["name"] for t in teachers}
+            rows = []
+            for a in assigns:
+                if a["kind"] != "subject" or a.get("grade") != grade:
+                    continue
+                d = ls[ls["subject_id"] == a["subject_id"]]
+                if a.get("stream"):
+                    d = d[d["Stream"] == a["stream"]]
+                if d.empty:
+                    continue
+                rows.append({"Teacher": tn.get(a["teacher_id"], "?"), "Subject": d["Subject"].iloc[0],
+                             "Class": f"{grade_label(grade)} {a.get('stream') or '(all)'}", "Learners": len(d),
+                             "Mean %": round(d["pct"].mean(), 1), "Meeting %": round(d["Meets"].mean() * 100)})
+            if rows:
+                st.dataframe(pd.DataFrame(rows).sort_values("Mean %", ascending=False), hide_index=True,
+                             use_container_width=True)
+                st.caption("Use this to share good practice and spot where a subject needs extra support - "
+                           "not to rank people on one set of marks.")
+            else:
+                st.info("No assigned teachers have marks for this class yet.")
+
+
+# ------------------------------ printable report forms -----------------------
+def _auto_comment(name, avg, level, change, strong, weak) -> str:
+    first = (name or "The learner").split()[0].title()
+    code = (level or "")[:2]
+    s = {"EE": f"{first} has had an excellent term and is exceeding expectations.",
+         "ME": f"{first} has done well this term and is meeting expectations.",
+         "AE": f"{first} is approaching expectations and can improve with steady daily revision.",
+         }.get(code, f"{first} is below expectations this term and needs close support and extra practice.")
+    if change is not None and change >= 3:
+        s += f" Good progress: up {change:.0f} points on last term."
+    elif change is not None and change <= -3:
+        s += f" Performance has dropped {abs(change):.0f} points since last term; let us work to recover it."
+    if strong:
+        s += f" Strongest in {strong}."
+    if weak and code in ("AE", "BE"):
+        s += f" Please give more attention to {weak}."
+    return s
+
+
+def _report_css() -> str:
+    return """
+*{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+body{font-family:Arial,Helvetica,sans-serif;color:#0f172a;margin:0;background:#e8edf5;font-size:12px}
+.noprint{padding:10px 16px;background:#1e3a8a;color:#fff;position:sticky;top:0;z-index:5;display:flex;gap:14px;align-items:center}
+.noprint button{background:#fff;color:#1e3a8a;border:0;border-radius:8px;padding:8px 16px;font-weight:700;cursor:pointer}
+.sheet{width:190mm;min-height:272mm;margin:12px auto;background:#fff;padding:10mm;border:1px solid #cbd5e1;page-break-after:always}
+.head{display:flex;align-items:center;gap:14px;border-bottom:3px solid #4f46e5;padding-bottom:8px}
+.head h1{margin:0;font-size:20px;color:#1e3a8a}.head h2{margin:2px 0 0;font-size:13px;color:#475569;font-weight:600}
+.head .meta{margin-left:auto;text-align:right;color:#475569;font-size:11px}
+.box{display:grid;grid-template-columns:1fr 1fr;gap:4px 18px;margin:10px 0;padding:8px 10px;background:#f1f5ff;border-radius:8px}
+.box b{color:#334155}
+table{width:100%;border-collapse:collapse;margin-top:6px}
+th{background:#1e3a8a;color:#fff;text-align:left;padding:6px 6px;font-size:11px}
+td{border-bottom:1px solid #e2e8f0;padding:5px 6px;vertical-align:middle}
+.bar{background:#e2e8f0;border-radius:4px;height:7px;width:80px;display:inline-block;margin-left:6px;vertical-align:middle}
+.bar i{display:block;height:7px;border-radius:4px;background:linear-gradient(90deg,#22d3ee,#4f46e5)}
+.sum{display:flex;gap:8px;margin:10px 0}
+.sum div{flex:1;border:1px solid #c7d2fe;border-radius:8px;padding:6px 8px;text-align:center;background:#fafaff}
+.sum span{display:block;color:#64748b;font-size:10px}.sum b{font-size:15px;color:#3730a3}
+.cm{margin-top:8px;border:1px solid #cbd5e1;border-radius:8px;padding:7px 10px;min-height:42px}
+.cm span{color:#64748b;font-size:10px;display:block;margin-bottom:2px}
+.sig{display:flex;gap:18px;margin-top:22px}.sig div{flex:1;border-top:1px solid #475569;padding-top:3px;color:#475569;font-size:10px}
+.legend{margin-top:8px;color:#64748b;font-size:9.5px}
+@media print{.noprint{display:none}body{background:#fff}.sheet{margin:0;border:0;width:auto;min-height:auto;padding:0}
+@page{size:A4;margin:12mm}.sheet:last-child{page-break-after:auto}}"""
+
+
+def _report_sheet(school, term, year, d, legend, opens) -> str:
+    e = html.escape
+    rows = "".join(
+        f'<tr><td>{e(r["Subject"])}</td><td>{r["got"]:g}/{r["out"]:g}</td>'
+        f'<td>{r["pct"]:.0f}%<span class="bar"><i style="width:{min(100, max(0, r["pct"])):.0f}%"></i></span></td>'
+        f'<td><b>{e(r["Level"])}</b></td><td>{int(r["sub_pos"])}/{int(r["sub_n"])}</td><td>{e(r["teacher"])}</td></tr>'
+        for r in d["rows"])
+    return f"""<div class="sheet"><div class="head">{logo_svg(54, d["uid"])}<div><h1>{e(school)}</h1>
+<h2>Learner Progress Report · {e(term)} {year}</h2></div><div class="meta">Printed {today_text()}</div></div>
+<div class="box"><div><b>Learner:</b> {e(d["name"])}</div><div><b>Admission No:</b> {e(d["adm"] or "-")}</div>
+<div><b>Class:</b> {e(d["class"])}</div><div><b>Parent / Guardian:</b> {e(d["parent"] or "-")}</div>
+<div><b>Subjects assessed:</b> {len(d["rows"])}</div><div><b>Parent phone:</b> {e(d["phone"] or "-")}</div></div>
+<table><tr><th>Subject</th><th>Marks</th><th>Score</th><th>Level</th><th>Class pos.</th><th>Teacher</th></tr>{rows}</table>
+<div class="sum"><div><span>Total marks</span><b>{d["got"]:g}/{d["out"]:g}</b></div>
+<div><span>Average</span><b>{d["avg"]:.1f}%</b></div><div><span>Overall level</span><b>{e(d["level"])}</b></div>
+<div><span>Stream position</span><b>{d["spos"]}/{d["sn"]}</b></div><div><span>Grade position</span><b>{d["gpos"]}/{d["gn"]}</b></div>
+<div><span>Last term avg</span><b>{d["prev"]}</b></div></div>
+<div class="cm"><span>Class teacher's comment{(" · " + e(d["ct"])) if d["ct"] else ""}</span>{e(d["comment"])}</div>
+<div class="cm"><span>Head teacher's remark</span>{e(d["head"])}</div>
+{f'<p style="margin:8px 0 0"><b>Next term opens:</b> {e(opens)}</p>' if opens else ''}
+<div class="sig"><div>Class teacher's signature</div><div>Head teacher's signature &amp; stamp</div><div>Parent's signature</div></div>
+<div class="legend">{e(legend)}</div></div>"""
+
+
+def render_report_forms(school_id, school, rules=None, kp="rf"):
+    import streamlit.components.v1 as comps
+    students, subjects = load("students", school_id), load("subjects", school_id)
+    tasks, scores = load("assessment_tasks", school_id), load("task_scores", school_id)
+    hero("🖨️ Report Forms", "Print learner progress reports for a class or a single learner", "grading")
+    allowed = None if rules is None else [r for r in rules if r[0] is None]
+    if allowed is not None and not allowed:
+        st.info("Report forms are printed by class teachers (their own class), the Exams Officer, "
+                "the Deputy Principal and the school admin.")
+        return
+    full = _analysis_frame(students, subjects, tasks, scores, None)
+    if full.empty:
+        st.info("No marks yet - report forms appear once teachers save marks.")
+        return
+    level = school.get("level", "")
+    grades = [g for g in (SCHOOL_LEVELS.get(level) or [x for v in SCHOOL_LEVELS.values() for x in v])
+              if (full["Grade"] == g).any() and _rule_ok(allowed, "x", g)]
+    if not grades:
+        st.info("No marked classes are available to you yet.")
+        return
+    c = st.columns(5)
+    grade = c[0].selectbox("Grade", grades, key=f"{kp}_g", format_func=grade_label)
+    g_all = full[full["Grade"] == grade]
+    streams = [s for s in sorted(x for x in g_all["Stream"].unique() if x) if _rule_ok(allowed, "x", grade, s)]
+    sopts = (["All streams"] if _rule_full(allowed, "x", grade) else []) + streams
+    stream = c[1].selectbox("Stream", sopts, key=f"{kp}_s")
+    year = c[2].selectbox("Year", sorted(g_all["year"].unique(), reverse=True), key=f"{kp}_y")
+    terms = [t for t in TERMS if ((g_all["year"] == year) & (g_all["term"] == t)).any()]
+    term = c[3].selectbox("Term", terms, key=f"{kp}_t", index=len(terms) - 1)
+    types = sorted(g_all["task_type"].unique())
+    pick_types = c[4].multiselect("Assessments", types, default=types, key=f"{kp}_ty")
+    g = g_all[(g_all["year"] == year) & g_all["task_type"].isin(pick_types)]
+    cur = g[g["term"] == term]
+    if cur.empty:
+        st.info("No marks for this selection.")
+        return
+
+    def per_learner(df):
+        x = df.groupby(["student_id", "Student", "Stream", "Subject", "subject_id"]).agg(
+            got=("got", "sum"), out=("out", "sum")).reset_index()
+        x["pct"] = x["got"] / x["out"] * 100
+        return x
+
+    ls = per_learner(cur)
+    ls["Level"] = [level_for(p, grade) for p in ls["pct"]]
+    ls["sub_pos"] = ls.groupby(["Subject", "Stream"])["pct"].rank(ascending=False, method="min")
+    ls["sub_n"] = ls.groupby(["Subject", "Stream"])["pct"].transform("count")
+    stu = ls.groupby(["student_id", "Student", "Stream"]).agg(avg=("pct", "mean"), got=("got", "sum"),
+                                                              out=("out", "sum")).reset_index()
+    stu["gpos"] = stu["avg"].rank(ascending=False, method="min").astype(int)
+    stu["gn"] = len(stu)
+    stu["spos"] = stu.groupby("Stream")["avg"].rank(ascending=False, method="min").astype(int)
+    stu["sn"] = stu.groupby("Stream")["avg"].transform("count")
+    before = [t for t in terms if TERMS.index(t) < TERMS.index(term)]
+    prev = {}
+    if before:
+        pv = per_learner(g[g["term"] == before[-1]]).groupby("student_id")["pct"].mean()
+        prev = pv.to_dict()
+
+    roster = stu[[(stream == "All streams" or s == stream) and _rule_ok(allowed, "x", grade, s) for s in stu["Stream"]]]
+    roster = roster.sort_values(["Stream", "Student"])
+    if roster.empty:
+        st.info("No learners with marks in this class.")
+        return
+    info = {s["id"]: s for s in students}
+    tn = {t["id"]: t["name"] for t in (safe(lambda: sb.table("teachers").select("id,name").eq("school_id", school_id)
+                                           .execute().data, "teachers") or [])}
+    asg = safe(lambda: sb.table("teacher_assignments").select("*").eq("school_id", school_id).execute().data,
+               "assignments") or []
+
+    def teacher_for(sub_id, st_):
+        names = [tn.get(a["teacher_id"], "") for a in asg if a["kind"] == "subject" and a.get("subject_id") == sub_id
+                 and a.get("grade") in (grade, "", None) and a.get("stream") in (st_, "", None)]
+        return ", ".join(sorted({n for n in names if n}))
+
+    def class_teacher(st_):
+        names = [tn.get(a["teacher_id"], "") for a in asg if a["kind"] == "class" and a.get("grade") == grade
+                 and a.get("stream") in (st_, "", None)]
+        return ", ".join(sorted({n for n in names if n}))
+
+    scale = LEVELS_8 if is_jss(grade) else LEVELS
+    legend = "Levels: " + " · ".join(f"{cd} {m} (≥{f}%)" for f, cd, m in scale)
+
+    picked = st.multiselect("Learners to print (leave all selected for the whole class)",
+                            list(roster["student_id"]), default=list(roster["student_id"]), key=f"{kp}_pick_{grade}_{stream}",
+                            format_func=lambda i: f"{roster.set_index('student_id').loc[i, 'Student']}")
+    drafts = {}
+    for r in roster.itertuples():
+        mine = ls[ls["student_id"] == r.student_id].sort_values("pct")
+        change = (r.avg - prev[r.student_id]) if r.student_id in prev else None
+        drafts[r.student_id] = _auto_comment(r.Student, r.avg, level_for(r.avg, grade), change,
+                                             mine["Subject"].iloc[-1] if len(mine) > 1 else "",
+                                             mine["Subject"].iloc[0] if len(mine) > 1 else "")
+    ed = pd.DataFrame({"student_id": picked,
+                       "Learner": [roster.set_index("student_id").loc[i, "Student"] for i in picked],
+                       "Class teacher's comment (edit if you wish)": [drafts[i] for i in picked]})
+    with st.expander("✍️ Review and edit comments", expanded=False):
+        ed = st.data_editor(ed, hide_index=True, use_container_width=True, disabled=["student_id", "Learner"],
+                            column_config={"student_id": None}, key=f"{kp}_cm_{grade}_{stream}_{term}_{year}_{len(picked)}")
+    head = st.text_input("Head teacher's remark (printed on every form)", key=f"{kp}_head",
+                         value="Keep up the effort and work closely with your teachers.")
+    opens = ""
+    if st.checkbox("Add the date next term opens", key=f"{kp}_op"):
+        opens = st.date_input("Next term opens", key=f"{kp}_opd").strftime("%A, %d %B %Y").replace(" 0", " ")
+    comments = dict(zip(ed["student_id"], ed.iloc[:, 2]))
+
+    sheets = []
+    for n, r in enumerate(roster[roster["student_id"].isin(picked)].itertuples()):
+        s = info.get(r.student_id, {})
+        rows = ls[ls["student_id"] == r.student_id].sort_values("Subject")
+        sheets.append(_report_sheet(school["name"], term, year, {
+            "uid": f"r{n}", "name": r.Student, "adm": s.get("admission_no") or "", "parent": s.get("parent_name") or "",
+            "phone": s.get("phone") or "", "class": class_label(grade_label(grade), r.Stream), "ct": class_teacher(r.Stream),
+            "rows": [{"Subject": x.Subject, "got": x.got, "out": x.out, "pct": x.pct, "Level": x.Level,
+                      "sub_pos": x.sub_pos, "sub_n": x.sub_n, "teacher": teacher_for(x.subject_id, r.Stream)}
+                     for x in rows.itertuples()],
+            "got": r.got, "out": r.out, "avg": r.avg, "level": level_for(r.avg, grade), "spos": r.spos, "sn": r.sn,
+            "gpos": r.gpos, "gn": r.gn, "prev": f"{prev[r.student_id]:.1f}%" if r.student_id in prev else "-",
+            "comment": comments.get(r.student_id, drafts.get(r.student_id, "")), "head": head}, legend, opens))
+    if not sheets:
+        st.info("Select at least one learner.")
+        return
+    doc = (f"<html><head><meta charset='utf-8'><style>{_report_css()}</style></head><body>"
+           f"<div class='noprint'><b>{len(sheets)} report form(s)</b>"
+           f"<button onclick='window.print()'>🖨️ Print / Save as PDF</button>"
+           f"<span>Tip: in the print window choose 'Save as PDF' to keep a copy.</span></div>{''.join(sheets)}</body></html>")
+    st.download_button("⬇️ Download forms (open the file and press Ctrl+P)", doc.encode("utf-8"),
+                       file_name=f"reports-{_slug(grade)}-{_slug(term)}-{year}.html", mime="text/html", key=f"{kp}_dl")
+    comps.html(doc, height=860, scrolling=True)
+
 
 # ---------------------------------------------------------------------------
 # Auth
@@ -2277,7 +3343,10 @@ if "logged_in" not in st.session_state:
     st.session_state.user = None
 
 if not st.session_state.logged_in:
-    hero("🏫 Multi-School Management System", "Students, grades, KNEC projects and SMS - all in one place.")
+    st.markdown(f'<div class="loginbrand">{logo_svg(92, "l")}<div class="brand-name">{APP_NAME}</div>'
+                f'<div class="brand-tag">{APP_TAGLINE}</div>'
+                f'<div class="datepill" style="display:inline-block;margin-top:14px">📅 {today_text()}</div></div>',
+                unsafe_allow_html=True)
     st.markdown("### Sign in")
     _, col, _ = st.columns([1, 2, 1])
     with col:
@@ -2292,13 +3361,6 @@ if not st.session_state.logged_in:
                     st.session_state.logged_in = True
                     st.session_state.user = res.data[0]
                     st.rerun()
-        with st.expander("Demo accounts"):
-            st.markdown("""
-            Super Admin: `superadmin` / `super123`  
-            Primary: `admin_primary` / `admin123`  
-            JSS: `admin_jss` / `admin123`  
-            Senior: `admin_senior` / `admin123`
-            """)
 
     st.markdown("---")
     st.subheader("Request to Register Your School")
@@ -2334,6 +3396,7 @@ role = user["role"]
 school_id = user.get("school_id")
 
 with st.sidebar:
+    st.markdown(f'<div class="sidebrand">{logo_svg(38, "s")}<b>{APP_NAME}</b></div>', unsafe_allow_html=True)
     st.markdown(f"### {user['username']}")
     st.caption(f"Role: **{role}**")
     if school_id:
@@ -2346,20 +3409,21 @@ with st.sidebar:
         st.rerun()
 
 with st.sidebar:
-    n_new = unread_count(role, school_id)
-    if st.button(f"✉️ Messages  ({n_new} new)" if n_new else "✉️ Messages", use_container_width=True,
+    n_new = unread_count(role, school_id) if role != "Teacher" else 0
+    if role != "Teacher" and st.button(f"✉️ Messages  ({n_new} new)" if n_new else "✉️ Messages", use_container_width=True,
                  type="primary" if st.session_state.get("view") == "messages" else "secondary", key="open_msgs"):
         st.session_state.view = "messages"
         st.rerun()
 
-if st.session_state.get("view") == "messages":
+if st.session_state.get("view") == "messages" and role != "Teacher":
     render_messages_page(role, school_id, user["username"])
     st.stop()
 
-hero("🏫 School Management System", f"Welcome back, {user['username']} · your data is stored securely in the cloud")
+topbar(f"Welcome back, {user['username']}")
 
 # ====================== SUPER ADMIN ======================
 if role == "SuperAdmin":
+    st.session_state["school_level"] = None
     st.header("Owner Control Panel")
     st.caption("Full oversight of every school on the platform.")
     t1, t2, t3, t4, t5 = st.tabs(["Schools", "Admins", "Requests", "Message Schools", "Conversations"])
@@ -2478,6 +3542,10 @@ if role == "SuperAdmin":
     with t5:
         render_owner_conversations()
 
+# ====================== TEACHER ======================
+elif role == "Teacher":
+    render_teacher_portal(user)
+
 # ====================== SCHOOL ADMIN ======================
 else:
     if not school_id:
@@ -2488,10 +3556,11 @@ else:
     if not school:
         st.error("School not found.")
         st.stop()
+    st.session_state["school_level"] = school[0].get("level")
     st.markdown(f'<span class="badge">🏫 {html.escape(school[0]["name"])} · {html.escape(school[0]["level"])}</span>', unsafe_allow_html=True)
 
     tabs = st.tabs(["🏠 Dashboard", "🎓 Students", "👩‍🏫 Teachers", "🗓️ Attendance", "📝 Grading",
-                    "🎯 KNEC Projects", "💻 Online Classes", "💬 Messages"])
+                    "📈 Analysis", "🖨️ Report Forms", "🎯 KNEC Projects", "💻 Online Classes", "💬 Messages"])
 
     with tabs[0]:
         render_dashboard(school_id)
@@ -2500,23 +3569,7 @@ else:
         render_students(school_id)
 
     with tabs[2]:
-        with st.form("add_teacher"):
-            name = st.text_input("Name")
-            subject = st.text_input("Subject")
-            email = st.text_input("Email")
-            phone = st.text_input("Phone")
-            if st.form_submit_button("Add") and name:
-                sb.table("teachers").insert({
-                    "id": str(uuid.uuid4())[:8],
-                    "school_id": school_id,
-                    "name": name, "subject": subject, "email": email, "phone": phone
-                }).execute()
-                refresh()
-                st.success("Added")
-                st.rerun()
-        teachers = sb.table("teachers").select("*").eq("school_id", school_id).execute().data
-        if teachers:
-            st.dataframe(pd.DataFrame(teachers), use_container_width=True, hide_index=True)
+        render_teachers_admin(school_id, school[0])
 
     with tabs[3]:
         students = sb.table("students").select("id,name").eq("school_id", school_id).execute().data
@@ -2543,12 +3596,18 @@ else:
         render_grades(school_id, school[0]["level"])
 
     with tabs[5]:
-        render_knec(school_id, school[0]["level"])
+        render_analysis(school_id, school[0]["level"], rules=None, all_view=True, kp="ad")
 
     with tabs[6]:
-        render_online(school_id, school[0]["name"], user["username"])
+        render_report_forms(school_id, school[0], rules=None, kp="ar")
 
     with tabs[7]:
+        render_knec(school_id, school[0]["level"])
+
+    with tabs[8]:
+        render_online(school_id, school[0]["name"], user["username"])
+
+    with tabs[9]:
         render_school_messages(school_id, user["username"])
         st.divider()
         st.subheader("Bulk SMS")
