@@ -2867,6 +2867,21 @@ div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 14px; }
 .kbadge{display:inline-block;color:#fff;border-radius:999px;padding:2px 10px;font-size:.72rem;font-weight:700;letter-spacing:.03em;vertical-align:middle}
 .fmeta{color:#64748b;font-size:.82rem;margin:2px 0 6px}
 div[data-testid="stVerticalBlockBorderWrapper"]:hover{box-shadow:0 10px 26px rgba(79,70,229,.10);transition:box-shadow .2s}
+/* Admin panels */
+.panel-intro h2{margin:0;font-size:1.5rem;color:#1e1b4b}
+.panel-intro p{margin:4px 0 14px;color:#64748b}
+.pcard{border-radius:20px;padding:22px 20px 18px;color:#fff;min-height:200px;box-shadow:0 14px 30px rgba(15,23,42,.18);margin-bottom:8px}
+.pcard h3{margin:10px 0 6px;font-size:1.2rem;color:#fff}
+.pcard p{margin:0;opacity:.93;font-size:.9rem;line-height:1.4}
+.pico{font-size:2rem}
+.pstat{display:inline-block;margin-top:12px;background:rgba(255,255,255,.22);border-radius:999px;padding:4px 12px;font-size:.8rem;font-weight:700}
+.panel-grading{background:linear-gradient(135deg,#4f46e5,#7c3aed 60%,#a855f7)}
+.panel-knec{background:linear-gradient(135deg,#0f766e,#0891b2 60%,#22d3ee)}
+.panel-online{background:linear-gradient(135deg,#be185d,#db2777 55%,#f97316)}
+.panel-crumb{font-weight:800;font-size:1.3rem;color:#1e1b4b;padding-top:6px}
+.cat-head{margin:6px 0 6px}
+.cat-level{background:#eef2ff;color:#3730a3;border-radius:999px;padding:4px 14px;font-weight:800}
+.cat-range{color:#64748b;margin-left:8px}
 </style>
 """, unsafe_allow_html=True)
 
@@ -3764,6 +3779,67 @@ def render_user_editor():
                 st.rerun()
 
 
+# ---------------------------------------------------------------------------
+# Admin landing: three panels (Grading, KNEC, Online). Screens are unchanged;
+# the panels only decide which one is shown.
+# ---------------------------------------------------------------------------
+PANEL_NAMES = {"grading": "Grading System", "knec": "KNEC Projects", "online": "Online Classes & Materials"}
+
+
+def render_home_panels(school_id: str, school: dict):
+    students = load("students", school_id)
+    subjects = load("subjects", school_id)
+    tasks = load("assessment_tasks", school_id)
+    knec_n = sum(1 for t in tasks if t.get("task_type") == "KNEC Project")
+    online_n = len(safe(lambda: sb.table("online_classes").select("id").eq("school_id", school_id).execute().data,
+                        "Could not load online classes") or [])
+    st.markdown(f'<div class="panel-intro"><h2>{html.escape(school["name"])}</h2>'
+                f'<p>Choose a panel to begin.</p></div>', unsafe_allow_html=True)
+    cards = [
+        ("grading", "📝", "Grading System", "Mark sheets, subjects and tasks, results, report forms and rankings",
+         f"{len(students)} learners · {len(subjects)} subjects", "panel-grading", "Open Grading System"),
+        ("knec", "🎯", "KNEC Projects", "Project design, groups, portfolios and learner project results",
+         f"{knec_n} project task(s)", "panel-knec", "Open KNEC Projects"),
+        ("online", "💻", "Online Classes & Materials", "Schedule live classes and share revision materials",
+         f"{online_n} class(es) scheduled", "panel-online", "Open Online Classes"),
+    ]
+    cols = st.columns(3)
+    for col, (key, icon, title, desc, stat, cls, label) in zip(cols, cards):
+        with col:
+            st.markdown(f'<div class="pcard {cls}"><div class="pico">{icon}</div><h3>{title}</h3>'
+                        f'<p>{desc}</p><span class="pstat">{stat}</span></div>', unsafe_allow_html=True)
+            if st.button(label, key=f"panel_{key}", use_container_width=True):
+                st.session_state["panel"] = key
+                st.rerun()
+
+
+def render_class_categories(school_id: str, school: dict):
+    """Shows the school's level and its classes (grades) with learner counts."""
+    lvl = school.get("level") or ""
+    students = load("students", school_id)
+    counts = {grade_label(g): sum(1 for s in students if normalize_grade(s.get("grade")) == g)
+              for g in SCHOOL_LEVELS.get(lvl, [])}
+    st.markdown(f'<div class="cat-head"><span class="cat-level">{html.escape(lvl)}</span>'
+                f'<span class="cat-range">{SCHOOL_LEVEL_TXT.get(lvl, "")}</span></div>', unsafe_allow_html=True)
+    if counts:
+        st.markdown(class_chips(counts), unsafe_allow_html=True)
+
+
+def render_panel(key: str, school_id: str, school: dict, user: dict):
+    c1, c2 = st.columns([1, 4])
+    if c1.button("← All panels", key="panel_back"):
+        st.session_state["panel"] = None
+        st.rerun()
+    c2.markdown(f'<div class="panel-crumb">{PANEL_NAMES[key]}</div>', unsafe_allow_html=True)
+    if key == "grading":
+        render_class_categories(school_id, school)
+        render_grades(school_id, school["level"])
+    elif key == "knec":
+        render_knec(school_id, school["level"])
+    else:
+        render_online(school_id, school["name"], user["username"])
+
+
 if not st.session_state.logged_in:
     st.markdown(f'<div class="loginbrand">{logo_svg(92, "l")}<div class="brand-name">{APP_NAME}</div>'
                 f'<div class="brand-tag">{APP_TAGLINE}</div>'
@@ -4013,81 +4089,77 @@ else:
     st.session_state["school_level"] = school[0].get("level")
     st.markdown(f'<span class="badge">🏫 {html.escape(school[0]["name"])} · {html.escape(school[0]["level"])}</span>', unsafe_allow_html=True)
 
-    tabs = st.tabs(["🏠 Dashboard", "🎓 Students", "👩‍🏫 Teachers", "🗓️ Attendance", "📝 Grading",
-                    "📈 Analysis", "🖨️ Report Forms", "🎯 KNEC Projects", "💻 Online Classes", "💬 Messages"])
+    panel = st.session_state.get("panel")
+    if panel in ("grading", "knec", "online"):
+        render_panel(panel, school_id, school[0], user)
+    else:
+        render_home_panels(school_id, school[0])
+        tabs = st.tabs(["🏠 Dashboard", "🎓 Students", "👩‍🏫 Teachers", "🗓️ Attendance",
+                        "📈 Analysis", "🖨️ Report Forms", "💬 Messages"])
 
-    with tabs[0]:
-        render_dashboard(school_id)
+        with tabs[0]:
+            render_dashboard(school_id)
 
-    with tabs[1]:
-        render_students(school_id)
+        with tabs[1]:
+            render_students(school_id)
 
-    with tabs[2]:
-        render_teachers_admin(school_id, school[0])
+        with tabs[2]:
+            render_teachers_admin(school_id, school[0])
 
-    with tabs[3]:
-        students = safe(lambda: sb.table("students").select("id,name").eq("school_id", school_id).execute().data,
-                        "Could not load students") or []
-        if students:
-            adate = st.date_input("Date", date.today(), key="att_date")
-            existing = safe(lambda: sb.table("attendance").select("student_id").eq("school_id", school_id)
-                            .eq("date", str(adate)).execute().data, "Could not load attendance") or []
-            done = {r["student_id"] for r in existing}
-            reg = pd.DataFrame([{"id": x["id"], "Student": x["name"], "Status": "Present"}
-                                for x in sorted(students, key=lambda x: x["name"]) if x["id"] not in done])
-            if done:
-                st.caption(f"{len(done)} already recorded for {adate}.")
-            if reg.empty:
-                st.success("Everyone is recorded for this date.")
-            else:
-                edited = st.data_editor(
-                    reg, hide_index=True, key=f"reg_{adate}", disabled=["id", "Student"],
-                    column_config={"id": None, "Status": st.column_config.SelectboxColumn(
-                        options=["Present", "Absent", "Late"], required=True)})
-                if st.button("Save register", type="primary", key="att_save"):
-                    rows = [{"id": str(uuid.uuid4())[:8], "school_id": school_id, "student_id": r["id"],
-                             "date": str(adate), "status": r["Status"]} for _, r in edited.iterrows()]
-                    if safe(lambda: sb.table("attendance").insert(rows).execute(), "Could not save register") is not None:
-                        st.success(f"Saved {len(rows)} records.")
-                        st.rerun()
-        att = safe(lambda: sb.table("attendance").select("*").eq("school_id", school_id)
-                   .order("date", desc=True).limit(500).execute().data, "Could not load attendance")
-        if att:
-            st.dataframe(pd.DataFrame(att), use_container_width=True, hide_index=True)
+        with tabs[3]:
+            students = safe(lambda: sb.table("students").select("id,name").eq("school_id", school_id).execute().data,
+                            "Could not load students") or []
+            if students:
+                adate = st.date_input("Date", date.today(), key="att_date")
+                existing = safe(lambda: sb.table("attendance").select("student_id").eq("school_id", school_id)
+                                .eq("date", str(adate)).execute().data, "Could not load attendance") or []
+                done = {r["student_id"] for r in existing}
+                reg = pd.DataFrame([{"id": x["id"], "Student": x["name"], "Status": "Present"}
+                                    for x in sorted(students, key=lambda x: x["name"]) if x["id"] not in done])
+                if done:
+                    st.caption(f"{len(done)} already recorded for {adate}.")
+                if reg.empty:
+                    st.success("Everyone is recorded for this date.")
+                else:
+                    edited = st.data_editor(
+                        reg, hide_index=True, key=f"reg_{adate}", disabled=["id", "Student"],
+                        column_config={"id": None, "Status": st.column_config.SelectboxColumn(
+                            options=["Present", "Absent", "Late"], required=True)})
+                    if st.button("Save register", type="primary", key="att_save"):
+                        rows = [{"id": str(uuid.uuid4())[:8], "school_id": school_id, "student_id": r["id"],
+                                 "date": str(adate), "status": r["Status"]} for _, r in edited.iterrows()]
+                        if safe(lambda: sb.table("attendance").insert(rows).execute(), "Could not save register") is not None:
+                            st.success(f"Saved {len(rows)} records.")
+                            st.rerun()
+            att = safe(lambda: sb.table("attendance").select("*").eq("school_id", school_id)
+                       .order("date", desc=True).limit(500).execute().data, "Could not load attendance")
+            if att:
+                st.dataframe(pd.DataFrame(att), use_container_width=True, hide_index=True)
 
-    with tabs[4]:
-        render_grades(school_id, school[0]["level"])
+        with tabs[4]:
+            render_analysis(school_id, school[0]["level"], rules=None, all_view=True, kp="ad")
 
-    with tabs[5]:
-        render_analysis(school_id, school[0]["level"], rules=None, all_view=True, kp="ad")
+        with tabs[5]:
+            render_report_forms(school_id, school[0], rules=None, kp="ar")
 
-    with tabs[6]:
-        render_report_forms(school_id, school[0], rules=None, kp="ar")
-
-    with tabs[7]:
-        render_knec(school_id, school[0]["level"])
-
-    with tabs[8]:
-        render_online(school_id, school[0]["name"], user["username"])
-
-    with tabs[9]:
-        render_school_messages(school_id, user["username"])
-        st.divider()
-        st.subheader("Bulk SMS")
-        message = st.text_area("Message")
-        studs = sb.table("students").select("phone").eq("school_id", school_id).execute().data
-        teaches = sb.table("teachers").select("phone").eq("school_id", school_id).execute().data
-        phones = [p["phone"] for p in studs + teaches if p.get("phone")]
-        selected = st.multiselect("Recipients", list(set(phones)))
-        manual = st.text_input("Or comma-separated numbers")
-        recipients = selected[:]
-        if manual:
-            recipients += [normalize_phone(x) for x in manual.split(",") if x.strip()]
-        recipients = sorted(set(r for r in recipients if r))
-        st.caption(f"{len(recipients)} recipient(s).")
-        if st.button("Send SMS", type="primary", disabled=not (message.strip() and recipients), key="admin_sms_send"):
-            result = send_bulk_sms(recipients, message, school_id)
-            if result["success"]:
-                st.success(f"SMS sent to {len(recipients)} recipient(s).")
-            else:
-                st.error(result["error"])
+        with tabs[6]:
+            render_school_messages(school_id, user["username"])
+            st.divider()
+            st.subheader("Bulk SMS")
+            message = st.text_area("Message")
+            studs = sb.table("students").select("phone").eq("school_id", school_id).execute().data
+            teaches = sb.table("teachers").select("phone").eq("school_id", school_id).execute().data
+            phones = [p["phone"] for p in studs + teaches if p.get("phone")]
+            selected = st.multiselect("Recipients", list(set(phones)))
+            manual = st.text_input("Or comma-separated numbers")
+            recipients = selected[:]
+            if manual:
+                recipients += [normalize_phone(x) for x in manual.split(",") if x.strip()]
+            recipients = sorted(set(r for r in recipients if r))
+            st.caption(f"{len(recipients)} recipient(s).")
+            if st.button("Send SMS", type="primary", disabled=not (message.strip() and recipients), key="admin_sms_send"):
+                result = send_bulk_sms(recipients, message, school_id)
+                if result["success"]:
+                    st.success(f"SMS sent to {len(recipients)} recipient(s).")
+                else:
+                    st.error(result["error"])
