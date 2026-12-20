@@ -2867,21 +2867,31 @@ div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 14px; }
 .kbadge{display:inline-block;color:#fff;border-radius:999px;padding:2px 10px;font-size:.72rem;font-weight:700;letter-spacing:.03em;vertical-align:middle}
 .fmeta{color:#64748b;font-size:.82rem;margin:2px 0 6px}
 div[data-testid="stVerticalBlockBorderWrapper"]:hover{box-shadow:0 10px 26px rgba(79,70,229,.10);transition:box-shadow .2s}
-/* Admin panels */
-.panel-intro h2{margin:0;font-size:1.5rem;color:#1e1b4b}
-.panel-intro p{margin:4px 0 14px;color:#64748b}
-.pcard{border-radius:20px;padding:22px 20px 18px;color:#fff;min-height:200px;box-shadow:0 14px 30px rgba(15,23,42,.18);margin-bottom:8px}
-.pcard h3{margin:10px 0 6px;font-size:1.2rem;color:#fff}
-.pcard p{margin:0;opacity:.93;font-size:.9rem;line-height:1.4}
-.pico{font-size:2rem}
-.pstat{display:inline-block;margin-top:12px;background:rgba(255,255,255,.22);border-radius:999px;padding:4px 12px;font-size:.8rem;font-weight:700}
-.panel-grading{background:linear-gradient(135deg,#4f46e5,#7c3aed 60%,#a855f7)}
-.panel-knec{background:linear-gradient(135deg,#0f766e,#0891b2 60%,#22d3ee)}
-.panel-online{background:linear-gradient(135deg,#be185d,#db2777 55%,#f97316)}
-.panel-crumb{font-weight:800;font-size:1.3rem;color:#1e1b4b;padding-top:6px}
-.cat-head{margin:6px 0 6px}
-.cat-level{background:#eef2ff;color:#3730a3;border-radius:999px;padding:4px 14px;font-weight:800}
-.cat-range{color:#64748b;margin-left:8px}
+/* Admin landing: header, summary numbers and panel tiles */
+.z-head{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;
+        background:linear-gradient(120deg,#1e1b4b,#312e81 55%,#4338ca);color:#fff;border-radius:22px;
+        padding:24px 28px;box-shadow:0 18px 40px rgba(30,27,75,.25);margin-bottom:18px}
+.z-eyebrow{font-size:.85rem;opacity:.8;letter-spacing:.04em;text-transform:uppercase}
+.z-school{font-size:1.9rem;font-weight:800;letter-spacing:-.02em;line-height:1.15;margin-top:2px}
+.z-sub{opacity:.85;font-size:.92rem;margin-top:4px}
+.z-date{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);border-radius:999px;padding:8px 16px;font-weight:600;font-size:.9rem}
+.z-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:22px}
+.z-kpi{display:flex;align-items:center;gap:12px;background:#fff;border:1px solid #e5e7eb;border-radius:16px;padding:14px 16px;box-shadow:0 4px 14px rgba(15,23,42,.05)}
+.z-kpi-ico{width:44px;height:44px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:1.3rem}
+.z-kpi-v{font-size:1.5rem;font-weight:800;color:#0f172a;line-height:1.1}
+.z-kpi-l{font-size:.8rem;color:#64748b}
+.z-sec{font-size:.8rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#64748b;margin:4px 0 10px}
+.z-tile{background:#fff;border:1px solid #e5e7eb;border-radius:20px;padding:20px 20px 16px;min-height:208px;
+        box-shadow:0 6px 18px rgba(15,23,42,.06);position:relative;overflow:hidden;margin-bottom:8px;transition:transform .18s, box-shadow .18s}
+.z-tile::before{content:"";position:absolute;left:0;top:0;right:0;height:5px;background:var(--c)}
+.z-tile:hover{transform:translateY(-3px);box-shadow:0 16px 32px rgba(15,23,42,.12)}
+.z-tile-top{display:flex;justify-content:space-between;align-items:center}
+.z-tile-ico{width:52px;height:52px;border-radius:14px;background:color-mix(in srgb,var(--c) 14%,#fff);display:flex;align-items:center;justify-content:center;font-size:1.6rem}
+.z-tile-arrow{color:var(--c);font-size:1.3rem;font-weight:700}
+.z-tile h3{margin:14px 0 6px;font-size:1.12rem;color:#0f172a;font-weight:800}
+.z-tile p{margin:0;color:#64748b;font-size:.88rem;line-height:1.45}
+.z-stat{display:inline-block;margin-top:12px;background:color-mix(in srgb,var(--c) 12%,#fff);color:var(--c);border-radius:999px;padding:4px 12px;font-size:.8rem;font-weight:700}
+@media (max-width: 900px){ .z-kpis{grid-template-columns:repeat(2,1fr)} }
 </style>
 """, unsafe_allow_html=True)
 
@@ -3790,24 +3800,44 @@ def render_home_panels(school_id: str, school: dict):
     students = load("students", school_id)
     subjects = load("subjects", school_id)
     tasks = load("assessment_tasks", school_id)
-    knec_n = sum(1 for t in tasks if t.get("task_type") == "KNEC Project")
+    teachers = safe(lambda: sb.table("teachers").select("id").eq("school_id", school_id).execute().data,
+                    "Could not load teachers") or []
     online_n = len(safe(lambda: sb.table("online_classes").select("id").eq("school_id", school_id).execute().data,
                         "Could not load online classes") or [])
-    st.markdown(f'<div class="panel-intro"><h2>{html.escape(school["name"])}</h2>'
-                f'<p>Choose a panel to begin.</p></div>', unsafe_allow_html=True)
+    knec_n = sum(1 for t in tasks if t.get("task_type") == "KNEC Project")
+    now = datetime.now(EAT)
+    greet = "Good morning" if now.hour < 12 else "Good afternoon" if now.hour < 17 else "Good evening"
+
+    st.markdown(
+        f'<div class="z-head"><div><div class="z-eyebrow">{greet}</div>'
+        f'<div class="z-school">{html.escape(school["name"])}</div>'
+        f'<div class="z-sub">{html.escape(school.get("level") or "")} school · choose a panel to begin</div></div>'
+        f'<div class="z-date">📅 {today_text()}</div></div>', unsafe_allow_html=True)
+
+    kpis = [("👩‍🎓", "Learners", len(students), "#4f46e5"), ("👩‍🏫", "Teachers", len(teachers), "#0891b2"),
+            ("📚", "Subjects", len(subjects), "#16a34a"), ("💻", "Classes scheduled", online_n, "#db2777")]
+    st.markdown('<div class="z-kpis">' + "".join(
+        f'<div class="z-kpi"><span class="z-kpi-ico" style="background:{c}1a;color:{c}">{i}</span>'
+        f'<div><div class="z-kpi-v">{v}</div><div class="z-kpi-l">{l}</div></div></div>'
+        for i, l, v, c in kpis) + "</div>", unsafe_allow_html=True)
+
+    st.markdown('<div class="z-sec">Panels</div>', unsafe_allow_html=True)
     cards = [
         ("grading", "📝", "Grading System", "Mark sheets, subjects and tasks, results, report forms and rankings",
-         f"{len(students)} learners · {len(subjects)} subjects", "panel-grading", "Open Grading System"),
+         f"{len(students)} learners · {len(subjects)} subjects", "#4f46e5", "Open Grading"),
         ("knec", "🎯", "KNEC Projects", "Project design, groups, portfolios and learner project results",
-         f"{knec_n} project task(s)", "panel-knec", "Open KNEC Projects"),
+         f"{knec_n} project task(s)", "#0891b2", "Open KNEC Projects"),
         ("online", "💻", "Online Classes & Materials", "Schedule live classes and share revision materials",
-         f"{online_n} class(es) scheduled", "panel-online", "Open Online Classes"),
+         f"{online_n} class(es) scheduled", "#db2777", "Open Online & Materials"),
     ]
     cols = st.columns(3)
-    for col, (key, icon, title, desc, stat, cls, label) in zip(cols, cards):
+    for col, (key, icon, title, desc, stat, color, label) in zip(cols, cards):
         with col:
-            st.markdown(f'<div class="pcard {cls}"><div class="pico">{icon}</div><h3>{title}</h3>'
-                        f'<p>{desc}</p><span class="pstat">{stat}</span></div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="z-tile" style="--c:{color}"><div class="z-tile-top">'
+                f'<span class="z-tile-ico">{icon}</span><span class="z-tile-arrow">→</span></div>'
+                f'<h3>{title}</h3><p>{desc}</p><span class="z-stat">{stat}</span></div>',
+                unsafe_allow_html=True)
             if st.button(label, key=f"panel_{key}", use_container_width=True):
                 st.session_state["panel"] = key
                 st.rerun()
