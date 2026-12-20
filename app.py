@@ -138,6 +138,131 @@ def send_bulk_sms(recipients: list[str], message: str, school_id: str | None = N
 # ---------------------------------------------------------------------------
 BUCKET = "portfolios"          # private Supabase Storage bucket
 MAX_UPLOAD_MB = 50             # Supabase free plan per-file limit
+# ---- uploads: one place for the rules (begin) -----------------------------
+PHOTO_MAX_MB = 10      # photos
+VIDEO_MAX_MB = 200     # short videos - the storage buckets must allow 200 MB too (see schema_media.sql)
+DOC_MAX_MB = 50        # PDFs, Office files, CSV / Excel, zip, audio
+PHOTO_EXT = ["jpg", "jpeg", "png", "webp", "gif", "heic"]
+VIDEO_EXT = ["mp4", "mov", "webm", "m4v"]
+DOC_EXT = ["pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "csv", "tsv", "txt", "rtf", "odt", "ods", "odp",
+           "zip", "mp3", "m4a", "wav"]
+ALLOWED_EXT = PHOTO_EXT + VIDEO_EXT + DOC_EXT
+LIMITS_TEXT = (f"Photos up to {PHOTO_MAX_MB} MB · short videos up to {VIDEO_MAX_MB} MB · "
+               f"PDF, Word, Excel, CSV, PowerPoint and other documents up to {DOC_MAX_MB} MB")
+KIND_LABEL = {"photo": "Photo", "video": "Video", "doc": "Document", "link": "Link"}
+KIND_LIMIT_MB = {"photo": PHOTO_MAX_MB, "video": VIDEO_MAX_MB, "doc": DOC_MAX_MB}
+KIND_COLOR = {"photo": "#db2777", "video": "#7c3aed", "doc": "#2563eb", "link": "#0891b2"}
+KIND_ICON = {"photo": "🖼️", "video": "🎬", "doc": "📄", "link": "🔗"}
+
+
+def ext_of(name) -> str:
+    name = str(name or "")
+    return name.rsplit(".", 1)[-1].lower() if "." in name else ""
+
+
+def file_kind(name) -> str:
+    ext = ext_of(name)
+    return "photo" if ext in PHOTO_EXT else "video" if ext in VIDEO_EXT else "doc" if ext in DOC_EXT else ""
+
+
+def size_text(n) -> str:
+    n = int(n or 0)
+    if n <= 0:
+        return ""
+    return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{n / 1024:.0f} KB"
+
+
+def check_files(files) -> list:
+    """Returns [(file, kind)] for the uploads that pass; an error is shown for each one that does not."""
+    ok = []
+    for f in files or []:
+        kind = file_kind(f.name)
+        if not kind:
+            st.error(f"{f.name}: this file type is not allowed. Use photos, short videos, PDF, Word, Excel, CSV or PowerPoint.")
+            continue
+        limit = KIND_LIMIT_MB[kind]
+        if f.size > limit * 1024 * 1024:
+            st.error(f"{f.name} is {size_text(f.size)}. {KIND_LABEL[kind]}s must be {limit} MB or smaller - skipped.")
+            continue
+        ok.append((f, kind))
+    return ok
+
+
+@st.cache_data(ttl=3000, show_spinner=False)
+def bucket_url(bucket: str, path: str):
+    return _sign(bucket, path, 3600)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def table_preview(url: str, ext: str):
+    if ext in ("csv", "tsv"):
+        return pd.read_csv(url, nrows=30, sep="\t" if ext == "tsv" else ",", on_bad_lines="skip",
+                           encoding_errors="replace")
+    return pd.read_excel(url, nrows=30)
+
+
+def kind_badge(kind: str, ext: str = "") -> str:
+    label = ext.upper() if ext else KIND_LABEL.get(kind, "File")
+    return (f'<span class="kbadge" style="background:{KIND_COLOR.get(kind, "#64748b")}">'
+            f'{KIND_ICON.get(kind, "📎")} {html.escape(label)}</span>')
+
+
+def media_strip(items: list):
+    counts = {"photo": 0, "video": 0, "doc": 0}
+    total = 0
+    for it in items:
+        k = file_kind(it.get("file_name")) if it.get("file_path") else ""
+        if k in counts:
+            counts[k] += 1
+        total += int(it.get("size_bytes") or 0)
+    tiles = [("mstat-photo", "🖼️ Photos", counts["photo"]), ("mstat-video", "🎬 Videos", counts["video"]),
+             ("mstat-doc", "📄 Documents", counts["doc"]),
+             ("mstat-store", "💾 Storage used", size_text(total) or "0 MB")]
+    st.markdown('<div class="mstrip">' + "".join(
+        f'<div class="mstat {c}"><span>{label}</span><b>{v}</b></div>' for c, label, v in tiles) + "</div>",
+        unsafe_allow_html=True)
+
+
+def media_preview(url: str, name: str, kind: str):
+    ext = ext_of(name)
+    if kind == "photo":
+        st.image(url, use_container_width=True)
+    elif kind == "video":
+        st.video(url)
+    elif ext == "pdf":
+        components.html(f'<iframe src="{html.escape(url)}" style="width:100%;height:460px;border:0;'
+                        f'border-radius:12px;background:#fff"></iframe>', height=470)
+    elif ext in ("csv", "tsv", "xls", "xlsx"):
+        try:
+            st.dataframe(table_preview(url, ext), use_container_width=True, hide_index=True)
+            st.caption("Preview: first 30 rows. Open the file for the full sheet.")
+        except Exception:  # noqa: BLE001
+            st.caption("No preview for this spreadsheet - open the file instead.")
+    else:
+        st.caption("No preview for this type - open the file to view it.")
+
+
+def item_card(m: dict, url, meta: str, key: str, actions=None):
+    """One library / portfolio item: coloured type badge, title, details, optional preview, actions."""
+    name = m.get("file_name") or ""
+    kind = file_kind(name) if m.get("file_path") else "link"
+    badge = kind_badge("link") if kind == "link" else kind_badge(kind, ext_of(name))
+    with st.container(border=True):
+        st.markdown(f'{badge} &nbsp;**{html.escape(str(m.get("title") or name))}**', unsafe_allow_html=True)
+        line = " · ".join(x for x in [name, size_text(m.get("size_bytes")), meta] if x)
+        if line:
+            st.markdown(f'<div class="fmeta">{html.escape(line)}</div>', unsafe_allow_html=True)
+        if m.get("description"):
+            st.write(m["description"])
+        if not url:
+            st.warning("Could not create a view link for this item.")
+        else:
+            if kind != "link" and st.checkbox("👁️ Preview", key=f"pv_{key}"):
+                media_preview(url, name, kind)
+            st.markdown(f"[Open file ↗]({url})" if kind != "link" else f"[Open link ↗]({url})")
+        if actions:
+            actions()
+# ---- uploads: one place for the rules (end) ------------------------------
 TASK_TYPES = ["Class Task", "Test", "Exam", "Assignment"]   # grading only; KNEC projects live in their own module
 TERMS = ["Term 1", "Term 2", "Term 3"]
 # CBC performance levels: (minimum %, code, meaning). Edit to match your school policy.
@@ -517,12 +642,19 @@ def _tab_groups(school_id, students, tasks, subjects):
 
 
 # -------------------------------- Portfolios --------------------------------
+def _portfolio_actions(it):
+    if st.checkbox("Delete this item", key=f"pdc_{it['id']}") and st.button("Confirm delete", key=f"pd_{it['id']}"):
+        safe(lambda: sb.storage.from_(BUCKET).remove([it["file_path"]]), "Could not delete file")
+        if safe(lambda: sb.table("project_portfolios").delete().eq("id", it["id"]).execute(),
+                "Could not delete record") is not None:
+            st.rerun()
+
+
 def _tab_portfolios(school_id, tasks, subjects):
     proj = [t for t in tasks if t["task_type"] == "KNEC Project"]
     if not proj:
         st.info("Design your project tasks first (**KNEC Project → Design tasks**).")
         return
-    sub_name = {s["id"]: s["name"] for s in subjects}
     tid = pick_project(tasks, subjects, "pf")["id"]
     groups = safe(lambda: sb.table("project_groups").select("id,name").eq("task_id", tid)
                   .order("created_at").execute().data, "Could not load groups") or []
@@ -530,74 +662,63 @@ def _tab_portfolios(school_id, tasks, subjects):
         st.info("Create groups for this project first (KNEC Groups tab).")
         return
     gname = {g["id"]: g["name"] for g in groups}
-
-    with st.form("upload_portfolio", clear_on_submit=True):
-        gid = st.selectbox("Group", list(gname), format_func=lambda i: gname[i])
-        title = st.text_input("Portfolio item title (e.g. Design sketch, Final product video)")
-        desc = st.text_area("Description / notes")
-        files = st.file_uploader(
-            f"Photos, videos or documents (max {MAX_UPLOAD_MB} MB each)", accept_multiple_files=True,
-            type=["jpg", "jpeg", "png", "webp", "mp4", "mov", "webm", "pdf", "doc", "docx"])
-        if st.form_submit_button("Upload to portfolio"):
-            if not files:
-                st.error("Choose at least one file.")
-            else:
-                ok = 0
-                for f in files:
-                    data = f.getvalue()
-                    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
-                        st.error(f"{f.name} is larger than {MAX_UPLOAD_MB} MB - skipped.")
-                        continue
-                    clean = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in f.name)
-                    path = f"{school_id}/{tid}/{gid}/{uuid.uuid4().hex[:8]}_{clean}"
-                    up = safe(lambda: sb.storage.from_(BUCKET).upload(
-                        path, data, {"content-type": f.type or "application/octet-stream"}),
-                        f"Upload failed for {f.name}")
-                    if up is None:
-                        continue
-                    rec = safe(lambda: sb.table("project_portfolios").insert({
-                        "school_id": school_id, "task_id": tid, "group_id": gid,
-                        "title": title.strip() or f.name, "description": desc,
-                        "file_path": path, "file_name": f.name,
-                        "file_type": f.type or "", "size_bytes": len(data),
-                    }).execute(), "Could not save portfolio record")
-                    if rec is None:  # don't leave orphan files in storage
-                        safe(lambda: sb.storage.from_(BUCKET).remove([path]), "Cleanup failed")
-                    else:
-                        ok += 1
-                if ok:
-                    st.success(f"Uploaded {ok} file(s).")
-                    st.rerun()
-
+    msg = st.session_state.pop("pf_msg", None)
+    if msg:
+        st.success(msg)
     items = safe(lambda: sb.table("project_portfolios").select("*").eq("task_id", tid)
                  .order("uploaded_at", desc=True).execute().data, "Could not load portfolio") or []
+    media_strip(items)
+
+    with st.expander("⬆️ Upload to the portfolio", expanded=not items):
+        st.caption(LIMITS_TEXT)
+        with st.form("upload_portfolio", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            gid = c1.selectbox("Group", list(gname), format_func=lambda i: gname[i])
+            title = c2.text_input("Portfolio item title (e.g. Design sketch, Final product video)")
+            desc = st.text_area("Description / notes", height=70)
+            files = st.file_uploader("Photos, videos or documents", accept_multiple_files=True,
+                                     type=ALLOWED_EXT, help=LIMITS_TEXT)
+            if st.form_submit_button("Upload to portfolio", type="primary"):
+                if not files:
+                    st.error("Choose at least one file.")
+                else:
+                    ok = 0
+                    for f, _kind in check_files(files):
+                        data = f.getvalue()
+                        clean = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in f.name)
+                        path = f"{school_id}/{tid}/{gid}/{uuid.uuid4().hex[:8]}_{clean}"
+                        up = safe(lambda: sb.storage.from_(BUCKET).upload(
+                            path, data, {"content-type": f.type or "application/octet-stream"}),
+                            f"Upload failed for {f.name}")
+                        if up is None:
+                            continue
+                        rec = safe(lambda: sb.table("project_portfolios").insert({
+                            "school_id": school_id, "task_id": tid, "group_id": gid,
+                            "title": title.strip() or f.name, "description": desc,
+                            "file_path": path, "file_name": f.name,
+                            "file_type": f.type or "", "size_bytes": len(data),
+                        }).execute(), "Could not save portfolio record")
+                        if rec is None:  # don't leave orphan files in storage
+                            safe(lambda: sb.storage.from_(BUCKET).remove([path]), "Cleanup failed")
+                        else:
+                            ok += 1
+                    if ok:
+                        st.session_state["pf_msg"] = f"Uploaded {ok} file(s) to the portfolio."
+                        st.rerun()
+
     st.subheader("Portfolio by group")
-    for gid, name in gname.items():
-        mine = [i for i in items if i["group_id"] == gid]
-        with st.expander(f"📁 {name} - {len(mine)} item(s)"):
+    for g_id, name in gname.items():
+        mine = [i for i in items if i["group_id"] == g_id]
+        with st.expander(f"📁 {name} · {len(mine)} item(s)", expanded=len(gname) == 1):
             if not mine:
                 st.caption("Nothing uploaded yet.")
-            for it in mine:
-                st.markdown(f"**{it['title']}**  ·  {it['file_name']}  ·  {it['uploaded_at'][:10]}")
-                if it.get("description"):
-                    st.caption(it["description"])
-                url = signed_url(it["file_path"])
-                ftype = it.get("file_type") or ""
-                if not url:
-                    st.warning("Could not create a view link for this file.")
-                elif ftype.startswith("image"):
-                    st.image(url, width=420)
-                elif ftype.startswith("video"):
-                    st.video(url)
-                else:
-                    st.markdown(f"[Open document]({url})")
-                if st.button("Delete item", key=f"di_{it['id']}"):
-                    safe(lambda: sb.storage.from_(BUCKET).remove([it["file_path"]]),
-                         "Could not delete file")
-                    safe(lambda: sb.table("project_portfolios").delete().eq("id", it["id"]).execute(),
-                         "Could not delete record")
-                    st.rerun()
-                st.divider()
+                continue
+            cols = st.columns(2)
+            for n, it in enumerate(mine):
+                with cols[n % 2]:
+                    item_card(it, bucket_url(BUCKET, it["file_path"]), it["uploaded_at"][:10],
+                              key=f"pf_{it['id']}", actions=lambda it=it: _portfolio_actions(it))
+
 
 
 # ------------------------- Results board & rankings --------------------------
@@ -1702,6 +1823,23 @@ def _material_line(m):
         st.markdown(f"{icon} {m['title']} (link unavailable)")
 
 
+def _mat_actions(m):
+    a, b = st.columns(2)
+    if m.get("file_path") and a.button("🔗 7-day share link", key=f"shr_{m['id']}"):
+        url = _sign(MATERIALS_BUCKET, m["file_path"], 7 * 24 * 3600)
+        if url:
+            st.code(url, language=None)
+            st.caption("Anyone with this link can open the file until it expires.")
+        else:
+            st.error("Could not create a link.")
+    if b.checkbox("Delete", key=f"mdc_{m['id']}") and b.button("Confirm delete", key=f"md_{m['id']}"):
+        if m.get("file_path"):
+            safe(lambda: sb.storage.from_(MATERIALS_BUCKET).remove([m["file_path"]]), "Could not delete file")
+        if safe(lambda: sb.table("learning_materials").delete().eq("id", m["id"]).execute(),
+                "Could not delete record") is not None:
+            st.rerun()
+
+
 def _materials(school_id, username, subjects, class_streams, students):
     sub_name = {s["id"]: s["name"] for s in subjects}
     classes = safe(lambda: sb.table("online_classes").select("id,title,starts_at").eq("school_id", school_id)
@@ -1714,7 +1852,9 @@ def _materials(school_id, username, subjects, class_streams, students):
         st.success(msg)
 
     with st.expander("⬆️ Upload revision material", expanded=True):
-        grade = st.selectbox("Grade (leave blank for all)", [""] + school_grades(), key="mt_grade", format_func=lambda g: grade_label(g) if g else "")
+        st.caption(LIMITS_TEXT)
+        grade = st.selectbox("Grade (leave blank for all)", [""] + school_grades(), key="mt_grade",
+                             format_func=lambda g: grade_label(g) if g else "")
         with st.form("upload_material", clear_on_submit=True):
             c1, c2, c3 = st.columns(3)
             title = c1.text_input("Title", placeholder="e.g. Fractions revision notes")
@@ -1726,11 +1866,9 @@ def _materials(school_id, username, subjects, class_streams, students):
             cls = c5.selectbox("Attach to an online class (optional)", [""] + list(cls_name),
                                format_func=lambda i: cls_name.get(i, "(none)"))
             desc = st.text_area("Description (optional)", height=70)
-            files = st.file_uploader(
-                f"Files (max {MAX_UPLOAD_MB} MB each)", accept_multiple_files=True,
-                type=["pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "jpg", "jpeg", "png", "mp4", "mp3", "txt", "zip"])
+            files = st.file_uploader("Files", accept_multiple_files=True, type=ALLOWED_EXT, help=LIMITS_TEXT)
             link = st.text_input("...or paste a link (YouTube, Google Drive, website)")
-            if st.form_submit_button("Add to library"):
+            if st.form_submit_button("Add to library", type="primary"):
                 if not files and not link.strip():
                     st.error("Choose a file or paste a link.")
                 elif link.strip() and not link.strip().lower().startswith("http"):
@@ -1745,11 +1883,8 @@ def _materials(school_id, username, subjects, class_streams, students):
                                 {**base, "title": title.strip() or link.strip()[:60], "link_url": link.strip()}).execute(),
                                 "Could not save the link") is not None:
                             added += 1
-                    for f in files or []:
+                    for f, _kind in check_files(files):
                         data = f.getvalue()
-                        if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
-                            st.error(f"{f.name} is larger than {MAX_UPLOAD_MB} MB - skipped.")
-                            continue
                         clean = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in f.name)
                         path = f"{school_id}/{uuid.uuid4().hex[:8]}_{clean}"
                         up = safe(lambda: sb.storage.from_(MATERIALS_BUCKET).upload(
@@ -1775,39 +1910,30 @@ def _materials(school_id, username, subjects, class_streams, students):
     if not mats:
         st.info("Nothing uploaded yet.")
         return
+    media_strip(mats)
     f1, f2, f3, f4 = st.columns(4)
     fs = f1.selectbox("Subject", ["All"] + list(sub_name), format_func=lambda i: sub_name.get(i, "All subjects"), key="ml_sub")
-    fg = f2.selectbox("Grade", ["All"] + sorted({m["grade"] for m in mats if m.get("grade")}, key=grade_sort_key), key="ml_grade")
+    fg = f2.selectbox("Grade", ["All"] + sorted({m["grade"] for m in mats if m.get("grade")}, key=grade_sort_key),
+                      key="ml_grade", format_func=lambda g: g if g == "All" else grade_label(g))
     ft = f3.selectbox("Type", ["All"] + MATERIAL_TYPES, key="ml_type")
     q = f4.text_input("Search title", key="ml_q").strip().lower()
     view = [m for m in mats
             if (fs == "All" or m.get("subject_id") == fs) and (fg == "All" or m.get("grade") == fg)
             and (ft == "All" or m.get("category") == ft) and (not q or q in m["title"].lower())]
     st.caption(f"{len(view)} of {len(mats)} item(s)")
-    for m in view:
-        with st.container(border=True):
-            _material_line(m)
+    if not view:
+        st.info("Nothing matches these filters.")
+    cols = st.columns(2)
+    for n, m in enumerate(view):
+        with cols[n % 2]:
+            url = m.get("link_url") if not m.get("file_path") else material_url(m["file_path"])
             meta = " · ".join(x for x in [
                 m.get("category"), sub_name.get(m.get("subject_id")),
                 class_label(m.get("grade"), m.get("stream")) if m.get("grade") else "All classes",
-                f"by {m['uploaded_by']}" if m.get("uploaded_by") else "", str(m.get("uploaded_at", ""))[:10]] if x)
-            st.caption(meta)
-            if m.get("description"):
-                st.write(m["description"])
-            a, b = st.columns(2)
-            if m.get("file_path") and a.button("🔗 Create 7-day share link", key=f"shr_{m['id']}"):
-                url = _sign(MATERIALS_BUCKET, m["file_path"], 7 * 24 * 3600)
-                if url:
-                    st.code(url, language=None)
-                    st.caption("Anyone with this link can open the file until it expires.")
-                else:
-                    st.error("Could not create a link.")
-            if b.checkbox("Delete", key=f"mdc_{m['id']}") and b.button("Confirm delete", key=f"md_{m['id']}"):
-                if m.get("file_path"):
-                    safe(lambda: sb.storage.from_(MATERIALS_BUCKET).remove([m["file_path"]]), "Could not delete file")
-                if safe(lambda: sb.table("learning_materials").delete().eq("id", m["id"]).execute(),
-                        "Could not delete record") is not None:
-                    st.rerun()
+                f"by {m['uploaded_by']}" if m.get("uploaded_by") else "",
+                str(m.get("uploaded_at", ""))[:10]] if x)
+            item_card(m, url, meta, key=m["id"], actions=lambda m=m: _mat_actions(m))
+
 
 
 # ---------------------------------------------------------------------------
@@ -2712,6 +2838,17 @@ div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 14px; }
 .sidebrand b { font-size: 1.25rem; color: #fff; letter-spacing: -.01em; }
 .loginbrand { text-align: center; padding: 18px 0 6px 0; }
 .loginbrand .brand-name { font-size: 2.6rem; } .loginbrand .brand-tag { font-size: 1rem; margin-top: 6px; }
+/* Media library */
+.mstrip{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:4px 0 14px}
+.mstat{border-radius:14px;padding:12px 14px;color:#fff;box-shadow:0 8px 20px rgba(15,23,42,.12)}
+.mstat span{display:block;font-size:.78rem;opacity:.92}.mstat b{font-size:1.4rem;letter-spacing:-.01em}
+.mstat-photo{background:linear-gradient(120deg,#db2777,#f472b6)}
+.mstat-video{background:linear-gradient(120deg,#7c3aed,#a78bfa)}
+.mstat-doc{background:linear-gradient(120deg,#2563eb,#38bdf8)}
+.mstat-store{background:linear-gradient(120deg,#0f766e,#14b8a6)}
+.kbadge{display:inline-block;color:#fff;border-radius:999px;padding:2px 10px;font-size:.72rem;font-weight:700;letter-spacing:.03em;vertical-align:middle}
+.fmeta{color:#64748b;font-size:.82rem;margin:2px 0 6px}
+div[data-testid="stVerticalBlockBorderWrapper"]:hover{box-shadow:0 10px 26px rgba(79,70,229,.10);transition:box-shadow .2s}
 </style>
 """, unsafe_allow_html=True)
 
