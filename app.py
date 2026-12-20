@@ -1250,6 +1250,17 @@ def _ms_norm(s) -> str:
     return re.sub(r"\s+", " ", str(s or "")).strip().lower()
 
 
+def df_download(df, sheet: str, base: str):
+    """-> (file_name, bytes, mime). Excel when openpyxl is installed, otherwise CSV, so the page never crashes."""
+    try:
+        import openpyxl  # noqa: F401
+        buf = io.BytesIO()
+        df.to_excel(buf, index=False, sheet_name=sheet)
+        return f"{base}.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    except ImportError:
+        return f"{base}.csv", df.to_csv(index=False).encode("utf-8-sig"), "text/csv"
+
+
 def _ms_template(title: str, cols: list, maxes: dict, roster: list):
     """-> (bytes, extension, mime). Falls back to CSV when openpyxl is not installed."""
     try:
@@ -2042,7 +2053,7 @@ def post_to_schools(school_ids: list, body: str, title: str = "") -> bool:
     return safe(lambda: sb.table("messages").insert(rows).execute(), "Could not post messages") is not None
 
 
-def _bubbles(msgs: list):
+def _bubbles(msgs: list, can_delete=None):
     for m in msgs:
         who = "assistant" if m["sender_role"] == "owner" else "user"
         with st.chat_message(who):
@@ -2050,6 +2061,13 @@ def _bubbles(msgs: list):
             if m.get("title"):
                 st.markdown(f"##### 📌 {html.escape(m['title'])}")
             st.write(m["body"])
+            if can_delete and can_delete(m):
+                with st.popover("🗑️ Delete"):
+                    st.caption("This permanently removes the message from the conversation. It cannot be undone.")
+                    if st.button("Delete message", key=f"msgdel_{m['id']}", type="primary"):
+                        if safe(lambda: sb.table("messages").delete().eq("id", m["id"]).execute(),
+                                "Could not delete the message") is not None:
+                            st.rerun()
 
 
 def render_school_messages(school_id: str, username: str):
@@ -2063,7 +2081,7 @@ def render_school_messages(school_id: str, username: str):
     if not msgs:
         st.info("No messages yet.")
     else:
-        _bubbles(msgs[-50:])
+        _bubbles(msgs[-50:], can_delete=lambda m: m["sender_role"] == "school")
     with st.form("school_reply", clear_on_submit=True):
         body = st.text_area("Write to the owner", max_chars=1000)
         if st.form_submit_button("Send") and body.strip():
@@ -2095,7 +2113,7 @@ def render_owner_conversations():
     if not msgs:
         st.info("No messages with this school yet.")
     else:
-        _bubbles(msgs[-50:])
+        _bubbles(msgs[-50:], can_delete=lambda m: True)
     with st.form("owner_reply", clear_on_submit=True):
         body = st.text_area(f"Message to {sname[sid]}", max_chars=1000)
         if st.form_submit_button("Send") and body.strip():
@@ -3125,10 +3143,13 @@ def render_teachers_admin(school_id: str, school: dict):
         with st.form(f"tl_form_{pick}"):
             u = st.text_input("Username", value=have or "")
             p = st.text_input("New password" if have else "Password", type="password")
-            if st.form_submit_button("Save login") and u.strip() and p:
+            if st.form_submit_button("Save login") and u.strip() and (p or have):
                 if have:
-                    r = safe(lambda: sb.table("users").update({"username": u.strip(), "password_hash": hash_password(p)})
-                             .eq("teacher_id", pick).execute(), "Could not update the login")
+                    changes = {"username": u.strip()}
+                    if p:
+                        changes["password_hash"] = hash_password(p)
+                    r = safe(lambda: sb.table("users").update(changes).eq("teacher_id", pick).execute(),
+                             "Could not update the login (the username may already be taken)")
                 else:
                     r = safe(lambda: sb.table("users").insert({
                         "username": u.strip(), "password_hash": hash_password(p), "role": "Teacher",
@@ -3351,11 +3372,9 @@ def render_analysis(school_id, school_level="", rules=None, all_view=True, kp="a
         board = board.rename(columns={"avg": "Average %", "n": "Subjects"}).sort_values("Position")
         board.insert(0, "Pos", board.pop("Position").map(lambda p: f"{MEDALS.get(p, '')} {p}".strip()))
         st.dataframe(board, use_container_width=True, hide_index=True)
-        buf = io.BytesIO()
-        board.to_excel(buf, index=False, sheet_name="Merit list")
-        st.download_button("⬇️ Download merit list (Excel)", buf.getvalue(), key=f"{kp}_dl",
-                           file_name=f"merit-list-{_slug(grade)}-{_slug(term)}-{year}.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        fname, fdata, fmime = df_download(board, "Merit list", f"merit-list-{_slug(grade)}-{_slug(term)}-{year}")
+        st.download_button("⬇️ Download merit list" + (" (Excel)" if fname.endswith(".xlsx") else " (CSV)"),
+                           fdata, key=f"{kp}_dl", file_name=fname, mime=fmime)
         a, b = st.columns(2)
         a.markdown("##### 🌟 Top 10")
         a.dataframe(stu.sort_values("avg", ascending=False).head(10)[["Student", "Stream", "avg", "Level"]]
@@ -3628,6 +3647,123 @@ if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
     st.session_state.user = None
 
+# ---------------------------------------------------------------------------
+# Accounts: edit / rename users, and usernames sent by email
+# ---------------------------------------------------------------------------
+def _cfg(key: str) -> str:
+    try:
+        v = st.secrets.get(key)
+    except Exception:  # noqa: BLE001
+        v = None
+    return str(v or os.getenv(key, "") or "")
+
+
+def send_email(to: str, subject: str, body: str):
+    """-> error text, or '' when sent. Needs SMTP_HOST, SMTP_USER, SMTP_PASSWORD (SMTP_PORT, SMTP_FROM optional)."""
+    import smtplib
+    from email.message import EmailMessage
+    host, user, pwd = _cfg("SMTP_HOST"), _cfg("SMTP_USER"), _cfg("SMTP_PASSWORD")
+    if not (host and user and pwd):
+        return "Email sending is not set up yet."
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = subject, _cfg("SMTP_FROM") or user, to
+    msg.set_content(body)
+    try:
+        with smtplib.SMTP(host, int(_cfg("SMTP_PORT") or 587), timeout=20) as s:
+            s.starttls()
+            s.login(user, pwd)
+            s.send_message(msg)
+        return ""
+    except Exception as e:  # noqa: BLE001
+        return f"Could not send the email: {str(e)[:160]}"
+
+
+def send_usernames(email: str, school_name: str = "") -> list:
+    """Emails the usernames of each active school registered with this address. The caller always shows the
+    same reply, so nobody can use this to find out which addresses are registered. Returns any send errors."""
+    em = email.strip().lower()
+    schools = safe(lambda: sb.table("schools").select("id,name,active,contact_email").execute().data,
+                   "Could not check schools") or []
+    hits = [s for s in schools if s.get("active", True) is not False
+            and (s.get("contact_email") or "").strip().lower() == em
+            and (not school_name.strip() or school_name.strip().lower() in (s.get("name") or "").lower())]
+    errors = []
+    for s in hits:
+        users = safe(lambda: sb.table("users").select("username,role,teacher_id").eq("school_id", s["id"])
+                     .execute().data, "Could not load logins") or []
+        names = "\n".join(f"  - {u['username']}  ({'Admin' if u['role'] == 'SchoolAdmin' else 'Teacher'})"
+                          for u in users) or "  (no logins have been created yet)"
+        body = (f"Hello,\n\nYou asked for the usernames for {s['name']} on {APP_NAME}.\n\n{names}\n\n"
+                "Passwords are never sent by email. If you have forgotten yours, ask your school admin to reset it.\n\n"
+                "If you did not ask for this, you can ignore this email.")
+        err = send_email(email.strip(), f"{APP_NAME}: your usernames", body)
+        if err:
+            errors.append(err)
+    return errors
+
+
+def render_user_editor():
+    """Owner: see every account, rename it, change its password or school, or delete it."""
+    msg = st.session_state.pop("ue_msg", None)
+    if msg:
+        st.success(msg)
+    users = safe(lambda: sb.table("users").select("username,role,school_id,teacher_id").execute().data,
+                 "Could not load accounts") or []
+    schools = safe(lambda: sb.table("schools").select("id,name").execute().data, "Could not load schools") or []
+    sname = {s["id"]: s["name"] for s in schools}
+    me = st.session_state.user["username"]
+    if not users:
+        st.info("No accounts yet.")
+        return
+    st.dataframe(pd.DataFrame([{"Username": u["username"], "Role": u["role"],
+                                "School": sname.get(u.get("school_id"), "-"),
+                                "Teacher login": "yes" if u.get("teacher_id") else ""} for u in users]),
+                 use_container_width=True, hide_index=True)
+    st.markdown("#### Edit an account")
+    pick = st.selectbox("Account", [u["username"] for u in users], key="ue_pick")
+    u = next(x for x in users if x["username"] == pick)
+    if pick == me:
+        st.caption("You are signed in as this account. After renaming it, sign in again with the new username.")
+    with st.form(f"ue_form_{pick}"):
+        new_name = st.text_input("Username", value=pick)
+        new_pwd = st.text_input("New password (leave blank to keep the current one)", type="password")
+        new_school = None
+        if u["role"] == "SchoolAdmin" and sname:
+            ids = list(sname)
+            cur = u.get("school_id") if u.get("school_id") in sname else ids[0]
+            new_school = st.selectbox("School", ids, index=ids.index(cur), format_func=lambda i: sname[i])
+        if st.form_submit_button("💾 Save changes", type="primary"):
+            nn = new_name.strip()
+            if not nn:
+                st.error("The username cannot be blank.")
+            elif new_pwd and len(new_pwd) < 8:
+                st.error("The password must be at least 8 characters.")
+            elif nn != pick and safe(lambda: sb.table("users").select("username").eq("username", nn).execute().data,
+                                     "Could not check the username"):
+                st.error("That username is already taken.")
+            else:
+                changes = {"username": nn}
+                if new_pwd:
+                    changes["password_hash"] = hash_password(new_pwd)
+                if new_school:
+                    changes["school_id"] = new_school
+                if safe(lambda: sb.table("users").update(changes).eq("username", pick).execute(),
+                        "Could not save changes") is not None:
+                    if pick == me:
+                        st.session_state.user = {**st.session_state.user, "username": nn}
+                    st.session_state["ue_msg"] = f"Saved changes to {nn}."
+                    st.rerun()
+    with st.expander("🗑️ Delete this account"):
+        if pick == me:
+            st.caption("You cannot delete the account you are signed in with.")
+        elif st.checkbox(f"I understand {pick} will no longer be able to sign in", key=f"ud_ok_{pick}") \
+                and st.button("Delete account", key=f"ud_{pick}"):
+            if safe(lambda: sb.table("users").delete().eq("username", pick).execute(),
+                    "Could not delete the account") is not None:
+                st.session_state["ue_msg"] = f"Deleted {pick}."
+                st.rerun()
+
+
 if not st.session_state.logged_in:
     st.markdown(f'<div class="loginbrand">{logo_svg(92, "l")}<div class="brand-name">{APP_NAME}</div>'
                 f'<div class="brand-tag">{APP_TAGLINE}</div>'
@@ -3647,6 +3783,19 @@ if not st.session_state.logged_in:
                     st.session_state.logged_in = True
                     st.session_state.user = res.data[0]
                     st.rerun()
+
+    with st.expander("🔎 Forgot your username?"):
+        st.caption("Enter the email your school registered with. We will send the usernames for that school to it.")
+        with st.form("forgot_user"):
+            f_school = st.text_input("School name (optional)")
+            f_email = st.text_input("Registered email")
+            if st.form_submit_button("Send my usernames") and f_email.strip():
+                errs = send_usernames(f_email, f_school)
+                if any("not set up" in e for e in errs):
+                    st.warning("Email sending is not set up yet. Please contact the ElimuPulse team.")
+                else:
+                    st.success("If that email is registered with an active school, its usernames have been sent "
+                               "to it. Check your inbox and spam folder.")
 
     st.markdown("---")
     st.subheader("Request to Register Your School")
@@ -3730,6 +3879,22 @@ if role == "SuperAdmin":
                 st.rerun()
 
         if schools:
+            st.markdown("#### Registered email for usernames")
+            st.caption("When a school asks for its usernames, they are emailed only to this address.")
+            sn = {s["id"]: s["name"] for s in schools}
+            cur_mail = {s["id"]: s.get("contact_email") or "" for s in schools}
+            pick_e = st.selectbox("School", list(sn), format_func=lambda i: sn[i], key="reg_pick")
+            with st.form(f"reg_email_{pick_e}"):
+                new_mail = st.text_input("Registered email", value=cur_mail[pick_e])
+                if st.form_submit_button("Save email"):
+                    if safe(lambda: sb.table("schools").update({"contact_email": new_mail.strip()})
+                            .eq("id", pick_e).execute(), "Could not save the email") is not None:
+                        st.session_state["owner_msg"] = f"Saved the registered email for {sn[pick_e]}."
+                        st.rerun()
+            if st.session_state.get("owner_msg", "").startswith("Saved the registered"):
+                st.success(st.session_state.pop("owner_msg"))
+
+        if schools:
             st.markdown("#### Remove a school")
             sname = {s["id"]: s["name"] for s in schools}
             doomed = st.selectbox("School", list(sname), format_func=lambda i: sname[i], key="owner_del_school")
@@ -3767,8 +3932,7 @@ if role == "SuperAdmin":
                         "role": "SchoolAdmin", "school_id": sid}).execute(), "Could not create admin") is not None:
                     st.success("Admin created.")
                     st.rerun()
-        users = sb.table("users").select("username,role,school_id").execute().data
-        st.dataframe(pd.DataFrame(users), use_container_width=True, hide_index=True)
+        render_user_editor()
 
     with t3:
         reqs = sb.table("registration_requests").select("*").order("date", desc=True).execute().data
@@ -3783,7 +3947,8 @@ if role == "SuperAdmin":
                             sb.table("schools").insert({
                                 "id": "sch" + str(uuid.uuid4())[:6],
                                 "name": r["school_name"], "level": r["level"],
-                                "code": r["school_name"][:3].upper(), "active": True
+                                "code": r["school_name"][:3].upper(), "active": True,
+                                "contact_email": r.get("contact_email") or ""
                             }).execute()
                             sb.table("registration_requests").update({"status": "Approved"}).eq("id", r["id"]).execute()
                             st.rerun()
