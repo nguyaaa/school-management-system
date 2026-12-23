@@ -908,11 +908,11 @@ def _all_rows(make_query) -> list:
         start += 1000
 
 
-def _school_data(sid):
+def _school_data(sid, kjsea=False):
     students = _all_rows(lambda: sb.table("students").select("*").eq("school_id", sid).order("id"))
     subjects = _all_rows(lambda: sb.table("subjects").select("*").eq("school_id", sid).order("id"))
     tasks = [t for t in _all_rows(lambda: sb.table("assessment_tasks").select("*").eq("school_id", sid).order("id"))
-             if t["task_type"] != "KNEC Project"]
+             if (t["task_type"] == "KNEC Project") == kjsea]
     ids, scores = [t["id"] for t in tasks], []
     for i in range(0, len(ids), 100):
         chunk = ids[i:i + 100]
@@ -944,6 +944,12 @@ def render_school_ranking(own_id=None, own_level=None, kp="sr"):
     level = own_level or c1.selectbox("Level", list(SCHOOL_LEVELS), index=1, key=f"{kp}_lv")
     term = c2.selectbox("Term", ["All"] + TERMS, key=f"{kp}_term")
     year = c3.selectbox("Year", ["All"] + list(range(datetime.now(EAT).year, 2023, -1)), index=1, key=f"{kp}_year")
+    kjsea = False
+    if level == "JSS":
+        kjsea = st.radio("Ranking", ["School assessments", "KJSEA"], horizontal=True,
+                         key=f"{kp}_kind") == "KJSEA"
+        if kjsea:
+            st.caption("KJSEA ranking uses the KNEC project marks entered in this app. It is not an official KNEC result.")
     if not st.button("Calculate ranking", type="primary", key=f"{kp}_go"):
         return
     rows = []
@@ -952,7 +958,7 @@ def render_school_ranking(own_id=None, own_level=None, kp="sr"):
         for sch in schools:
             if sch.get("active") is False and sch["id"] != own_id:
                 continue
-            res = school_points(*_school_data(sch["id"]), term, year)
+            res = school_points(*_school_data(sch["id"], kjsea), term, year)
             if res:
                 rows.append({"id": sch["id"], "School": sch["name"], "Learners": res[0],
                              "Mean points": round(res[1], 3), "Total points": res[2]})
@@ -967,7 +973,7 @@ def render_school_ranking(own_id=None, own_level=None, kp="sr"):
     if own_id is None:
         st.dataframe(df.drop(columns="id"), use_container_width=True, hide_index=True)
         st.download_button("Download ranking (CSV)", df.drop(columns="id").to_csv(index=False),
-                           f"school_ranking_{level}.csv", "text/csv", key=f"{kp}_dl")
+                           f"{'kjsea' if kjsea else 'school'}_ranking_{level}.csv", "text/csv", key=f"{kp}_dl")
     else:
         mine = df[df["id"] == own_id]
         if mine.empty:
