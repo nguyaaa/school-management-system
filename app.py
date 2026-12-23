@@ -356,6 +356,107 @@ def roster_for(students: list, task: dict) -> list:
     return [s for s in students if (s.get("grade") or "").strip().lower() == g]
 
 
+# ---------------------------------------------------------------------------
+# KJSEA assessment PDFs (JSS only). Table: schema_kjsea.sql, files: portfolios bucket
+# ---------------------------------------------------------------------------
+KJSEA_CATEGORIES = ["Assessment paper", "Marking scheme", "Learner script", "Results / grading report",
+                    "KNEC circular / guideline"]
+KJSEA_NEEDS_SUBJECT = ["Learner script", "Results / grading report"]
+
+
+def _kjsea_delete(d):
+    if st.checkbox("Delete this PDF", key=f"kjdc_{d['id']}") and st.button("Confirm delete", key=f"kjd_{d['id']}"):
+        if safe(lambda: sb.table("kjsea_documents").delete().eq("id", d["id"]).execute(),
+                "Could not delete record") is not None:
+            safe(lambda: sb.storage.from_(BUCKET).remove([d["file_path"]]), "Could not delete file")
+            st.rerun()
+
+
+def render_kjsea(school_id, subjects, username, kp="kj", edit=None, view=None):
+    """edit / view are teacher permission rules; None means school admin (everything)."""
+    sub_name = {s["id"]: s["name"] for s in subjects}
+    grades = SCHOOL_LEVELS["JSS"]
+    st.markdown("##### KJSEA assessment PDFs")
+    msg = st.session_state.pop(f"{kp}_msg", None)
+    if msg:
+        st.success(msg)
+
+    if edit is None or edit:
+        with st.expander("⬆️ Upload a PDF", expanded=True):
+            with st.form(f"{kp}_form", clear_on_submit=False):
+                c1, c2, c3 = st.columns(3)
+                cat = c1.selectbox("Category", KJSEA_CATEGORIES)
+                grade = c2.selectbox("Grade", grades, index=len(grades) - 1)
+                sub = c3.selectbox("Subject", [""] + list(sub_name),
+                                   format_func=lambda i: sub_name.get(i, "All subjects"))
+                c4, c5, c6 = st.columns(3)
+                term = c4.selectbox("Term", TERMS)
+                year = c5.number_input("Year", 2024, 2040, datetime.now(EAT).year)
+                title = c6.text_input("Title (optional)")
+                files = st.file_uploader("PDF files", type=["pdf"], accept_multiple_files=True,
+                                         help=f"PDF only, up to {DOC_MAX_MB} MB each")
+                if st.form_submit_button("Upload", type="primary"):
+                    if not files:
+                        st.error("Choose at least one PDF.")
+                    elif not sub and cat in KJSEA_NEEDS_SUBJECT:
+                        st.error(f"Choose a subject for: {cat}.")
+                    elif edit is not None and not (sub and _rule_ok(edit, sub, grade)):
+                        st.error("You can only upload for the subjects and grades assigned to you.")
+                    else:
+                        ok = 0
+                        for f, _kind in check_files(files):
+                            data = f.getvalue()
+                            if ext_of(f.name) != "pdf" or not data.startswith(b"%PDF"):
+                                st.error(f"{f.name} is not a valid PDF - skipped.")
+                                continue
+                            clean = "".join(ch if ch.isascii() and (ch.isalnum() or ch in "._-") else "_"
+                                            for ch in f.name)
+                            path = f"{school_id}/kjsea/{uuid.uuid4().hex[:8]}_{clean}"
+                            if safe(lambda: sb.storage.from_(BUCKET).upload(
+                                    path, data, {"content-type": "application/pdf"}),
+                                    f"Upload failed for {f.name}") is None:
+                                continue
+                            rec = safe(lambda: sb.table("kjsea_documents").insert({
+                                "school_id": school_id, "category": cat, "grade": grade,
+                                "subject_id": str(sub) if sub else None, "term": term, "year": int(year),
+                                "title": title.strip() or f.name, "file_path": path, "file_name": f.name,
+                                "size_bytes": len(data), "uploaded_by": username}).execute(),
+                                "Could not save the record")
+                            if rec is None:  # don't leave orphan files in storage
+                                safe(lambda: sb.storage.from_(BUCKET).remove([path]), "Cleanup failed")
+                            else:
+                                ok += 1
+                        if ok:
+                            st.session_state[f"{kp}_msg"] = f"Uploaded {ok} PDF(s)."
+                            st.rerun()
+
+    docs = safe(lambda: sb.table("kjsea_documents").select("*").eq("school_id", school_id)
+                .order("uploaded_at", desc=True).execute().data, "Run schema_kjsea.sql first") or []
+    by_id = {str(k): v for k, v in sub_name.items()}
+    if view is not None:
+        docs = [d for d in docs if not d.get("subject_id") or any(
+            _rule_ok(view, k, d["grade"]) for k in sub_name if str(k) == d["subject_id"])]
+    if not docs:
+        st.info("No KJSEA PDFs uploaded yet.")
+        return
+    f1, f2, f3 = st.columns(3)
+    fc = f1.selectbox("Show category", ["All"] + KJSEA_CATEGORIES, key=f"{kp}_fc")
+    fg = f2.selectbox("Show grade", ["All"] + grades, key=f"{kp}_fg")
+    fs = f3.selectbox("Show subject", ["All"] + list(by_id), key=f"{kp}_fs",
+                      format_func=lambda i: by_id.get(i, "All"))
+    shown = [d for d in docs if fc in ("All", d["category"]) and fg in ("All", d["grade"])
+             and fs in ("All", d.get("subject_id"))]
+    st.caption(f"{len(shown)} of {len(docs)} PDF(s)")
+    cols = st.columns(2)
+    for n, d in enumerate(shown):
+        with cols[n % 2]:
+            meta = " · ".join([d["category"], by_id.get(d.get("subject_id"), "All subjects"), d["grade"],
+                               f"{d['term']} {d['year']}", f"by {d.get('uploaded_by') or '-'}"])
+            mine = edit is None or d.get("uploaded_by") == username
+            item_card(d, bucket_url(BUCKET, d["file_path"]), meta, key=f"{kp}_{d['id']}",
+                      actions=(lambda d=d: _kjsea_delete(d)) if mine else None)
+
+
 def render_grades(school_id: str, level: str = ""):
     """Grading module: continuous assessment, tests and exams. KNEC projects are separate."""
     students = load("students", school_id)
@@ -363,7 +464,13 @@ def render_grades(school_id: str, level: str = ""):
     tasks = [t for t in load("assessment_tasks", school_id) if t["task_type"] != "KNEC Project"]
 
     hero("📝 Grading Hub", "Subjects, class tasks, tests and exams · marks, reports and rankings", "grading")
-    tabs = st.tabs(["📋 Mark Sheet", "📚 Subjects & Tasks", "✏️ Enter Marks", "🧾 Results", "📊 Reports", "🏆 Rankings"])
+    names = ["📋 Mark Sheet", "📚 Subjects & Tasks", "✏️ Enter Marks", "🧾 Results", "📊 Reports", "🏆 Rankings"]
+    if level == "JSS":
+        names.append("📑 KJSEA PDFs")
+    tabs = st.tabs(names)
+    if level == "JSS":
+        with tabs[6]:
+            render_kjsea(school_id, subjects, st.session_state.user["username"], kp="kja")
     with tabs[0]:
         _marksheet(school_id, students, subjects, tasks, "Grading", "gr", level=level)
     with tabs[1]:
@@ -781,6 +888,96 @@ MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 
 def _pos_label(r, text):
     return f"{MEDALS.get(int(r), '')} {text}".strip() if pd.notna(r) else ""
+
+
+# ------------------------------- School ranking ------------------------------
+# Points per subject: EE1=8 ... BE2=1 (8-level scale) or EE=4 ... BE=1 (4-level scale).
+def _points(pct, grade) -> int:
+    codes = [c for _, c, _ in (LEVELS_8 if is_jss(grade) else LEVELS)]
+    return len(codes) - codes.index(level_for(pct, grade))
+
+
+def _all_rows(make_query) -> list:
+    """Supabase returns at most 1000 rows per request, so read in pages."""
+    out, start = [], 0
+    while True:
+        page = make_query().range(start, start + 999).execute().data or []
+        out += page
+        if len(page) < 1000:
+            return out
+        start += 1000
+
+
+def _school_data(sid):
+    students = _all_rows(lambda: sb.table("students").select("*").eq("school_id", sid).order("id"))
+    subjects = _all_rows(lambda: sb.table("subjects").select("*").eq("school_id", sid).order("id"))
+    tasks = [t for t in _all_rows(lambda: sb.table("assessment_tasks").select("*").eq("school_id", sid).order("id"))
+             if t["task_type"] != "KNEC Project"]
+    ids, scores = [t["id"] for t in tasks], []
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        scores += _all_rows(lambda: sb.table("task_scores").select("task_id,student_id,marks,remarks")
+                            .in_("task_id", chunk).order("task_id").order("student_id"))
+    return students, subjects, tasks, scores
+
+
+def school_points(students, subjects, tasks, scores, term, year):
+    """-> (learners, mean points, total points), or None when the school has no marks for the period."""
+    m, board, _ = build_board(students, subjects, tasks, scores, term, year)
+    if board is None:
+        return None
+    g = m.dropna(subset=["pct"]).groupby(["student_id", "subject_id"])[["pw", "weight"]].sum()
+    g = g[g["weight"] > 0]
+    if g.empty:
+        return None
+    grade = board["Grade"].to_dict()
+    g["points"] = [_points(round(pw / w, 1), grade[sid])
+                   for (sid, _), pw, w in zip(g.index, g["pw"], g["weight"])]
+    per_learner = g.groupby(level=0)["points"].mean()
+    return len(per_learner), float(per_learner.mean()), int(g["points"].sum())
+
+
+def render_school_ranking(own_id=None, own_level=None, kp="sr"):
+    """own_id=None: owner sees every school. Otherwise a school sees only its own position."""
+    st.markdown("##### School ranking by points")
+    c1, c2, c3 = st.columns(3)
+    level = own_level or c1.selectbox("Level", list(SCHOOL_LEVELS), index=1, key=f"{kp}_lv")
+    term = c2.selectbox("Term", ["All"] + TERMS, key=f"{kp}_term")
+    year = c3.selectbox("Year", ["All"] + list(range(datetime.now(EAT).year, 2023, -1)), index=1, key=f"{kp}_year")
+    if not st.button("Calculate ranking", type="primary", key=f"{kp}_go"):
+        return
+    rows = []
+    try:
+        schools = sb.table("schools").select("id,name,level,active").eq("level", level).execute().data or []
+        for sch in schools:
+            if sch.get("active") is False and sch["id"] != own_id:
+                continue
+            res = school_points(*_school_data(sch["id"]), term, year)
+            if res:
+                rows.append({"id": sch["id"], "School": sch["name"], "Learners": res[0],
+                             "Mean points": round(res[1], 3), "Total points": res[2]})
+    except Exception as e:  # noqa: BLE001 - a partial ranking would be wrong, so show none
+        st.error(f"Could not calculate the ranking: {e}")
+        return
+    if not rows:
+        st.info("No marks have been entered for this period.")
+        return
+    df = pd.DataFrame(rows).sort_values(["Mean points", "School"], ascending=[False, True])
+    df.insert(0, "Position", df["Mean points"].rank(ascending=False, method="min").astype(int))
+    if own_id is None:
+        st.dataframe(df.drop(columns="id"), use_container_width=True, hide_index=True)
+        st.download_button("Download ranking (CSV)", df.drop(columns="id").to_csv(index=False),
+                           f"school_ranking_{level}.csv", "text/csv", key=f"{kp}_dl")
+    else:
+        mine = df[df["id"] == own_id]
+        if mine.empty:
+            st.info("Your school has no marks for this period yet.")
+        else:
+            r = mine.iloc[0]
+            a, b, c = st.columns(3)
+            a.metric("Position", f"{r['Position']} of {len(df)}")
+            b.metric("Mean points", f"{r['Mean points']:.3f}")
+            c.metric("Total points", int(r["Total points"]))
 
 
 # ---------------------------------- Reports ---------------------------------
@@ -3230,7 +3427,13 @@ def render_teacher_portal(user: dict):
     roles = [r for r in (teacher.get("roles") or "").split(",") if r]
     chips = "".join(f'<span class="chip"><b>{html.escape(r)}</b></span> ' for r in roles)
     st.markdown(f'<span class="badge">🏫 {html.escape(school["name"])}</span> {chips}', unsafe_allow_html=True)
-    tabs = st.tabs(["🏠 My classes", "📋 Mark sheets", "📈 Analysis", "🖨️ Report forms", "💻 Online classes"])
+    names = ["🏠 My classes", "📋 Mark sheets", "📈 Analysis", "🖨️ Report forms", "💻 Online classes"]
+    if school.get("level") == "JSS":
+        names.append("📑 KJSEA PDFs")
+    tabs = st.tabs(names)
+    if school.get("level") == "JSS":
+        with tabs[5]:
+            render_kjsea(school_id, subjects, user["username"], kp="kjt", edit=edit, view=view)
     with tabs[0]:
         st.markdown(f"### Welcome, {html.escape(teacher['name'])}")
         if not assigns and not all_view and not edit:
@@ -4003,7 +4206,10 @@ if role == "SuperAdmin":
     st.session_state["school_level"] = None
     st.header("Owner Control Panel")
     st.caption("Full oversight of every school on the platform.")
-    t1, t2, t3, t4, t5 = st.tabs(["Schools", "Admins", "Requests", "Message Schools", "Conversations"])
+    t1, t2, t3, t4, t5, t6 = st.tabs(["Schools", "Admins", "Requests", "Message Schools", "Conversations",
+                                      "🏆 School Ranking"])
+    with t6:
+        render_school_ranking(kp="sr_owner")
 
     with t1:
         schools = sb.table("schools").select("*").execute().data or []
@@ -4161,7 +4367,10 @@ else:
     else:
         render_home_panels(school_id, school[0])
         tabs = st.tabs(["🏠 Dashboard", "🎓 Students", "👩‍🏫 Teachers", "🗓️ Attendance",
-                        "📈 Analysis", "🖨️ Report Forms", "💬 Messages"])
+                        "📈 Analysis", "🖨️ Report Forms", "💬 Messages", "🏆 School Rank"])
+
+        with tabs[7]:
+            render_school_ranking(school_id, school[0]["level"], kp="sr_admin")
 
         with tabs[0]:
             render_dashboard(school_id)
